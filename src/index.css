@@ -1,0 +1,352 @@
+@import "@fontsource/plus-jakarta-sans/400.css";
+@import "@fontsource/plus-jakarta-sans/500.css";
+@import "@fontsource/plus-jakarta-sans/600.css";
+@import "@fontsource/plus-jakarta-sans/700.css";
+@import "@fontsource/jetbrains-mono/400.css";
+@import "@fontsource/jetbrains-mono/500.css";
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme inline {
+    --font-heading: var(--font-sans);
+    --font-sans: 'Plus Jakarta Sans', ui-sans-serif, system-ui, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    --color-sidebar-ring: var(--sidebar-ring);
+    --color-sidebar-border: var(--sidebar-border);
+    --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+    --color-sidebar-accent: var(--sidebar-accent);
+    --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+    --color-sidebar-primary: var(--sidebar-primary);
+    --color-sidebar-foreground: var(--sidebar-foreground);
+    --color-sidebar: var(--sidebar);
+    --color-chart-5: var(--chart-5);
+    --color-chart-4: var(--chart-4);
+    --color-chart-3: var(--chart-3);
+    --color-chart-2: var(--chart-2);
+    --color-chart-1: var(--chart-1);
+    --color-ring: var(--ring);
+    --color-input: var(--input);
+    --color-border: var(--border);
+    --color-destructive: var(--destructive);
+    --color-accent-foreground: var(--accent-foreground);
+    --color-accent: var(--accent);
+    --color-muted-foreground: var(--muted-foreground);
+    --color-muted: var(--muted);
+    --color-secondary-foreground: var(--secondary-foreground);
+    --color-secondary: var(--secondary);
+    --color-primary-foreground: var(--primary-foreground);
+    --color-primary: var(--primary);
+    --color-popover-foreground: var(--popover-foreground);
+    --color-popover: var(--popover);
+    --color-card-foreground: var(--card-foreground);
+    --color-card: var(--card);
+    --color-foreground: var(--foreground);
+    --color-background: var(--background);
+    --radius-sm: calc(var(--radius) * 0.6);
+    --radius-md: calc(var(--radius) * 0.8);
+    --radius-lg: var(--radius);
+    --radius-xl: calc(var(--radius) * 1.4);
+    --radius-2xl: calc(var(--radius) * 1.8);
+    --radius-3xl: calc(var(--radius) * 2.2);
+    --radius-4xl: calc(var(--radius) * 2.6);
+}
+
+:root {
+    color-scheme: light;
+    --background: oklch(1 0 0);
+    --foreground: oklch(0.145 0 0);
+    --card: oklch(1 0 0);
+    --card-foreground: oklch(0.145 0 0);
+    --popover: oklch(1 0 0);
+    --popover-foreground: oklch(0.145 0 0);
+    --primary: oklch(0.205 0 0);
+    --primary-foreground: oklch(0.985 0 0);
+    --secondary: oklch(0.97 0 0);
+    --secondary-foreground: oklch(0.205 0 0);
+    --muted: oklch(0.97 0 0);
+    --muted-foreground: oklch(0.556 0 0);
+    --accent: oklch(0.97 0 0);
+    --accent-foreground: oklch(0.205 0 0);
+    --destructive: oklch(0.577 0.245 27.325);
+    --border: oklch(0.922 0 0);
+    --input: oklch(0.922 0 0);
+    --ring: oklch(0.708 0 0);
+    --chart-1: oklch(0.646 0.222 41.116);
+    --chart-2: oklch(0.6 0.118 184.704);
+    --chart-3: oklch(0.398 0.07 227.392);
+    --chart-4: oklch(0.828 0.189 84.429);
+    --chart-5: oklch(0.769 0.188 70.08);
+    --radius: 0.625rem;
+    --sidebar: oklch(0.985 0 0);
+    --sidebar-foreground: oklch(0.145 0 0);
+    --sidebar-primary: oklch(0.205 0 0);
+    --sidebar-primary-foreground: oklch(0.985 0 0);
+    --sidebar-accent: oklch(0.97 0 0);
+    --sidebar-accent-foreground: oklch(0.205 0 0);
+    --sidebar-border: oklch(0.922 0 0);
+    --sidebar-ring: oklch(0.708 0 0);
+}
+
+.dark {
+    color-scheme: dark;
+    --background: oklch(0.145 0 0);
+    --foreground: oklch(0.985 0 0);
+    --card: oklch(0.205 0 0);
+    --card-foreground: oklch(0.985 0 0);
+    --popover: oklch(0.205 0 0);
+    --popover-foreground: oklch(0.985 0 0);
+    --primary: oklch(0.922 0 0);
+    --primary-foreground: oklch(0.205 0 0);
+    --secondary: oklch(0.269 0 0);
+    --secondary-foreground: oklch(0.985 0 0);
+    --muted: oklch(0.269 0 0);
+    --muted-foreground: oklch(0.708 0 0);
+    --accent: oklch(0.269 0 0);
+    --accent-foreground: oklch(0.985 0 0);
+    --destructive: oklch(0.704 0.191 22.216);
+    --border: oklch(1 0 0 / 10%);
+    --input: oklch(1 0 0 / 15%);
+    --ring: oklch(0.556 0 0);
+    --chart-1: oklch(0.87 0 0);
+    --chart-2: oklch(0.556 0 0);
+    --chart-3: oklch(0.439 0 0);
+    --chart-4: oklch(0.371 0 0);
+    --chart-5: oklch(0.269 0 0);
+    --sidebar: oklch(0.205 0 0);
+    --sidebar-foreground: oklch(0.985 0 0);
+    --sidebar-primary: oklch(0.488 0.243 264.376);
+    --sidebar-primary-foreground: oklch(0.985 0 0);
+    --sidebar-accent: oklch(0.269 0 0);
+    --sidebar-accent-foreground: oklch(0.985 0 0);
+    --sidebar-border: oklch(1 0 0 / 10%);
+    --sidebar-ring: oklch(0.556 0 0);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+    }
+  html, body, #root {
+    @apply h-full w-full overflow-hidden;
+    }
+  body {
+    @apply bg-background text-foreground;
+    }
+  html {
+    @apply font-sans;
+    }
+}
+
+/* Subtle thin scrollbar fallback */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background-color: color-mix(in oklab, var(--muted-foreground) 25%, transparent);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background-color: color-mix(in oklab, var(--muted-foreground) 45%, transparent);
+}
+
+/* Custom scrollbar for our chat container - hidden to use custom CSS/JS track */
+.scrollbar-custom {
+  scrollbar-width: none; /* Firefox */
+  -ms-overflow-style: none; /* IE and Edge */
+}
+.scrollbar-custom::-webkit-scrollbar {
+  display: none; /* Chrome, Safari, Opera */
+  width: 0;
+  height: 0;
+}
+
+/* Ensure the sidebar left-rail remains interactive, uncovered, and fully functional at all times, even during open dialogs */
+.sidebar-rail-always-active {
+  z-index: 9999 !important;
+  pointer-events: auto !important;
+}
+
+.sidebar-rail-always-active * {
+  pointer-events: auto !important;
+}
+
+/* Simple, elegant focus shadow/glow for Search Bar/Command Palette with custom animations */
+@keyframes search-entry {
+  from {
+    opacity: 0;
+    transform: translateX(-50%) scale(0.95) translateY(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(-50%) scale(1) translateY(0);
+  }
+}
+
+.search-dialog-popup {
+  --shadow-color-dim: rgba(0, 0, 0, 0.15);
+  border: 1px solid var(--border);
+  box-shadow: 0 20px 50px -12px var(--shadow-color-dim);
+  position: fixed !important;
+  top: 15vh !important;
+  left: 50% !important;
+  right: auto !important;
+  transform-origin: center center;
+  opacity: 0 !important;
+  transform: translateX(-50%) scale(0.95) translateY(12px) !important;
+  transition: opacity 0.28s cubic-bezier(0.16, 1, 0.3, 1), transform 0.28s cubic-bezier(0.16, 1, 0.3, 1) !important;
+  animation: none !important;
+}
+
+.dark .search-dialog-popup {
+  --shadow-color-dim: rgba(0, 0, 0, 0.55);
+  border: 1px solid var(--border);
+}
+
+.search-dialog-popup[data-open] {
+  opacity: 1 !important;
+  transform: translateX(-50%) scale(1) translateY(0) !important;
+  animation: search-entry 0.28s cubic-bezier(0.16, 1, 0.3, 1) forwards !important;
+}
+
+.search-dialog-popup[data-closed] {
+  opacity: 0 !important;
+  transform: translateX(-50%) scale(0.95) translateY(12px) !important;
+  pointer-events: none;
+  animation: none !important;
+}
+
+.search-dialog-popup:focus-within {
+  /* No focused highlights/outline as requested */
+}
+
+/* Syntax highlighting tokens for dark code cards */
+pre code.hljs {
+  display: block;
+  color: #e4e4e7;
+  background: transparent;
+}
+.hljs-comment,
+.hljs-quote {
+  color: #71717a;
+  font-style: italic;
+}
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-subst {
+  color: #c084fc;
+}
+.hljs-number,
+.hljs-literal,
+.hljs-variable,
+.hljs-template-variable,
+.hljs-tag .hljs-attr {
+  color: #38bdf8;
+}
+.hljs-string,
+.hljs-doctag {
+  color: #4ade80;
+}
+.hljs-title,
+.hljs-section,
+.hljs-selector-id {
+  color: #fbbf24;
+}
+.hljs-type,
+.hljs-class .hljs-title {
+  color: #f472b6;
+}
+.hljs-built_in,
+.hljs-builtin-name {
+  color: #60a5fa;
+}
+
+/* Skip off-screen layout/paint for settled chat messages without breaking scrollIntoView */
+.msg-settled-visibility {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 180px;
+}
+
+/* Interactive MathLive WYSIWYG editor (targets bare math-field to guard React Custom Element className attribute quirk) */
+math-field,
+math-field.uaw-mathfield {
+  display: inline-block;
+  width: auto;
+  min-width: 2.25rem;
+  max-width: 100%;
+  min-height: 1.4rem;
+  padding: 0 2px;
+  font-size: 0.95rem;
+  line-height: 1.35;
+  vertical-align: middle;
+  text-align: left;
+  color: var(--foreground) !important;
+  background: transparent !important;
+  background-color: transparent !important;
+  border: 0 !important;
+  outline: none !important;
+  box-shadow: none !important;
+  cursor: text;
+  --background: transparent;
+  --text-font-family: inherit;
+  --caret-color: var(--primary);
+  --primary-color: var(--primary);
+  --selection-background-color: color-mix(in oklab, var(--primary) 22%, transparent);
+  --selection-color: var(--foreground);
+  --contains-highlight-background-color: color-mix(in oklab, var(--primary) 12%, transparent);
+  --placeholder-color: var(--muted-foreground);
+  --placeholder-opacity: 0.45;
+  --box-placeholder-color: color-mix(in oklab, var(--primary) 65%, var(--muted-foreground));
+  --smart-fence-opacity: 0.55;
+}
+
+math-field.uaw-mathfield-display {
+  display: block;
+  width: 100%;
+  min-height: 2rem;
+  padding: 2px 4px;
+  font-size: 1.12rem;
+  text-align: left;
+}
+
+math-field:focus,
+math-field:focus-within,
+math-field.uaw-mathfield:focus,
+math-field.uaw-mathfield:focus-within {
+  outline: none !important;
+  box-shadow: none !important;
+}
+
+math-field::part(content),
+math-field.uaw-mathfield::part(content) {
+  padding: 2px 0;
+}
+
+math-field::part(virtual-keyboard-toggle),
+math-field::part(menu-toggle),
+math-field.uaw-mathfield::part(virtual-keyboard-toggle),
+math-field.uaw-mathfield::part(menu-toggle) {
+  display: none !important;
+}
+
+.uaw-mafs-container .MafsView {
+  --mafs-bg: var(--card);
+  --mafs-fg: var(--foreground);
+  --mafs-origin-color: var(--foreground);
+  --mafs-line-color: color-mix(in oklab, var(--border) 85%, var(--muted-foreground));
+  --grid-line-subdivision-color: color-mix(in oklab, var(--border) 42%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

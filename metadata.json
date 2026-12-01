@@ -1,0 +1,8 @@
+{
+  "name": "LM Workspace",
+  "description": "A refined, professional, and powerful workspace for orchestrating modern language models, smart documents, and interactive environments.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

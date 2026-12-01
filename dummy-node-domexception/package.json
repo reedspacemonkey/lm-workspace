@@ -1,0 +1,6 @@
+{
+  "name": "node-domexception",
+  "version": "1.0.0",
+  "description": "Mock native DOMException for Node.js",
+  "main": "index.js"
+}
