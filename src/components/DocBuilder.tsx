@@ -59,6 +59,7 @@ import {
   computeArtifactDiffPair,
   parseDocCheckpoints,
 } from "@/lib/docWorkstation";
+import type { ChatSession, Message } from "@/lib/db";
 
 export type { DocCheckpoint };
 
@@ -99,7 +100,8 @@ interface DocBuilderProps {
   activeDraft: string;
   onUpdateDraft?: (content: string) => void;
   onInsertDraftMention?: () => void;
-  sessions: any[];
+  sessions: ChatSession[];
+  messages?: Message[];
   currentSessionId: string | null;
 }
 
@@ -404,6 +406,7 @@ export const DocBuilder = ({
   onUpdateDraft,
   onInsertDraftMention,
   sessions,
+  messages,
   currentSessionId,
 }: DocBuilderProps) => {
   const [docType, setDocType] = useState<DocType>("markdown");
@@ -471,15 +474,46 @@ export const DocBuilder = ({
   const activeDraftRef = useRef(activeDraft);
   activeDraftRef.current = activeDraft;
 
-  // Derive artifacts created inside the active conversation
+  // Derive artifacts created inside the active conversation (covering unsaved & streaming chats)
   const activeSession = useMemo(
-    () => sessions.find((s) => s.id === currentSessionId) || null,
+    () => (currentSessionId ? sessions.find((s) => s.id === currentSessionId) || null : null),
     [sessions, currentSessionId]
   );
 
+  const sourceMessages = useMemo<Message[]>(
+    () => (Array.isArray(messages) ? messages : activeSession?.messages || []),
+    [messages, activeSession?.messages]
+  );
+
+  const [extractionMessages, setExtractionMessages] = useState<Message[]>(sourceMessages);
+  const prevExtractMetaRef = useRef<{ sessionId: string | null; count: number }>({
+    sessionId: currentSessionId,
+    count: sourceMessages.length,
+  });
+
+  useEffect(() => {
+    const prev = prevExtractMetaRef.current;
+    const sessionChanged = prev.sessionId !== currentSessionId;
+    const countChanged = prev.count !== sourceMessages.length;
+    prevExtractMetaRef.current = {
+      sessionId: currentSessionId,
+      count: sourceMessages.length,
+    };
+
+    if (sessionChanged || countChanged || sourceMessages.length === 0) {
+      setExtractionMessages(sourceMessages);
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      setExtractionMessages(sourceMessages);
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [sourceMessages, currentSessionId]);
+
   const chatArtifacts = useMemo<ChatArtifact[]>(
-    () => extractChatArtifacts(activeSession?.messages || [], activeDraft),
-    [activeSession?.messages, activeDraft]
+    () => extractChatArtifacts(extractionMessages, activeDraft),
+    [extractionMessages, activeDraft]
   );
 
   const activeArtifact = useMemo(() => {
@@ -571,7 +605,7 @@ export const DocBuilder = ({
       setCurrentSlideIndex(0);
       return;
     }
-    const hasMessages = (activeSession?.messages?.length || 0) > 0;
+    const hasMessages = sourceMessages.length > 0;
     const isStaleTemplate =
       activeDraft.trim() === DOC_WORKSTATION_TEMPLATES.markdown.trim();
     if (activeDraft && (hasMessages || !isStaleTemplate)) {
@@ -588,7 +622,7 @@ export const DocBuilder = ({
       setDocContent("");
       setDocType("markdown");
     }
-  }, [activeArtifact, activeDraft, isManualBlank, activeSession?.messages?.length]);
+  }, [activeArtifact, activeDraft, isManualBlank, sourceMessages.length]);
 
   const handleContentChange = useCallback(
     (val: string) => {

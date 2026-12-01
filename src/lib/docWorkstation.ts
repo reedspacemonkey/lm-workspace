@@ -108,12 +108,14 @@ function inferArtifactTitle(content: string, lang: string, fallbackIndex: number
   return `Chat Document #${fallbackIndex}`;
 }
 
+import type { Message } from "./db";
+
 /**
  * Extracts artifacts, interactive HTML/SVG canvases, LaTeX manuscripts,
  * code modules, and rich Markdown documents created inside the active chat session.
  */
 export function extractChatArtifacts(
-  messages: Array<{ id?: string; role: string; text: string; timestamp?: number }> = [],
+  messages: ReadonlyArray<Pick<Message, "id" | "role" | "content"> & { timestamp?: number }> = [],
   activeDraft?: string
 ): ChatArtifact[] {
   const artifacts: ChatArtifact[] = [];
@@ -130,7 +132,7 @@ export function extractChatArtifacts(
 
   for (let mIdx = 0; mIdx < messages.length; mIdx++) {
     const msg = messages[mIdx];
-    const text = (msg?.text || "").trim();
+    const text = (msg?.content || "").trim();
     if (!text) continue;
     const role = msg.role === "user" ? "user" : "model";
 

@@ -1306,18 +1306,15 @@ export default function App() {
                   initial={{ width: "0%" }}
                   animate={{ width: "50%" }}
                   transition={{ type: "spring", stiffness: 300, damping: 30 }}
-                  className="bg-background flex flex-col h-full border-l border-border/50 shrink-0 overflow-hidden"
+                  className="bg-background flex flex-col h-full border-l border-border/50 shrink-0 min-w-0 overflow-hidden"
                 >
-                  <div className="w-[50vw] flex flex-col h-full">
+                  <div className="w-full min-w-0 flex flex-col h-full">
                     <Suspense fallback={<LazyPanelFallback label="Loading Artifact..." />}>
                       <ArtifactRenderer
                         artifact={currentArtifact}
                         onClose={() => setCurrentArtifact(null)}
                         activeDraft={draftContent}
-                        onApplyDraft={(newContent) => {
-                          setDraftContent(newContent);
-                          toast.success("Applied artifact changes to active document draft!");
-                        }}
+                        onApplyDraft={handleDraftChange}
                       />
                     </Suspense>
                   </div>

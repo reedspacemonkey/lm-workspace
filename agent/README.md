@@ -4,8 +4,8 @@ This directory is the central operational index for autonomous agents executing 
 
 ## 1. Governance Architecture
 * `.system-instruction.md` - Injected system instructions and operational directives for active AI agents.
-* `tasks.md` - Active, pending work items with binary execution states.
-* `completed_tasks.md` - Permanent append-only ledger of verified milestones and receipts.
+* `tasks.md` - Active, pending `[ ]` work items only (binary execution states; move completed `[x]` items immediately to `completed_tasks.md`).
+* `completed_tasks.md` - Permanent append-only ledger of verified `[x]` milestones and receipts.
 * `USER_DECISION_PROTOCOL.md` - Mandatory schema for user decision requests.
 * `skills/` - Standardized, flat catalog of executable skills (*.skill.md).
 * `docs/` - Architectural blueprints, design specifications, and RFC proposals.

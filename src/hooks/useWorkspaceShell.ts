@@ -12,7 +12,7 @@ import {
   DEFAULT_GENERATION_PARAMS,
   normalizeThinkingForModel,
 } from "../constants/models";
-import { normalizeLegacyModelId } from "../constants/settings";
+import { normalizeGenerationParams, normalizeLegacyModelId } from "../constants/settings";
 import { PRESET_PROFILES } from "../constants/presets";
 import * as db from "../lib/db";
 import { vectorIndex } from "../lib/vectorRAG";
@@ -785,7 +785,7 @@ export function useWorkspaceShell(opts: UseWorkspaceShellOptions) {
       };
 
       if (profile) {
-        applySelectedParams({ ...profile.params });
+        applySelectedParams(normalizeGenerationParams(profile.params));
         return;
       }
       const preset = PRESET_PROFILES.find((p) => p.id === id);
@@ -1065,20 +1065,26 @@ export function useWorkspaceShell(opts: UseWorkspaceShellOptions) {
 
   const addStopSequence = useCallback(() => {
     const trimmed = stopSequenceInput.trim();
-    if (trimmed && !params.stopSequences.includes(trimmed)) {
+    const existingStops = Array.isArray(params?.stopSequences) ? params.stopSequences : [];
+    if (trimmed && !existingStops.includes(trimmed)) {
       setParams((prev) => ({
         ...prev,
-        stopSequences: [...prev.stopSequences, trimmed],
+        stopSequences: [
+          ...(Array.isArray(prev?.stopSequences) ? prev.stopSequences : []),
+          trimmed,
+        ],
       }));
       setStopSequenceInput("");
     }
-  }, [stopSequenceInput, params.stopSequences, setParams, setStopSequenceInput]);
+  }, [stopSequenceInput, params?.stopSequences, setParams, setStopSequenceInput]);
 
   const removeStopSequence = useCallback(
     (seq: string) => {
       setParams((prev) => ({
         ...prev,
-        stopSequences: prev.stopSequences.filter((s) => s !== seq),
+        stopSequences: (Array.isArray(prev?.stopSequences) ? prev.stopSequences : []).filter(
+          (s) => s !== seq
+        ),
       }));
     },
     [setParams]

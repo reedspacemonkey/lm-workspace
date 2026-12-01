@@ -53,6 +53,7 @@ import {
   getModelById,
   getModelDisplayName,
   getModelsForProvider,
+  PROVIDERS,
 } from "@/constants/models";
 import type { GenerationParams, Message } from "@/services/geminiService";
 import type { ChatTitlingMode } from "@/lib/chatTitle";
@@ -60,7 +61,10 @@ import {
   computeSessionHeaderMetrics,
   formatWorkspaceExportFilename,
 } from "@/lib/workspaceHelpers";
-import { triggerBlobDownload } from "@/lib/workspaceArchive";
+import {
+  buildSessionMarkdownExport,
+  triggerBlobDownload,
+} from "@/lib/workspaceArchive";
 import type * as db from "@/lib/db";
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
@@ -503,28 +507,11 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = memo(({
                           Switch Model
                         </span>
                       </div>
-                      {[
-                        "google",
-                        "openai",
-                        "anthropic",
-                        "deepseek",
-                        "huggingface",
-                        "llamacpp",
-                      ].map((prov) => {
+                      {PROVIDERS.map((providerObj) => {
+                        const prov = providerObj.id;
                         const provModels = getModelsForProvider(prov);
                         if (provModels.length === 0) return null;
-                        const provLabel =
-                          prov === "google"
-                            ? "Google Gemini"
-                            : prov === "openai"
-                              ? "OpenAI GPT"
-                              : prov === "anthropic"
-                                ? "Anthropic Claude"
-                                : prov === "deepseek"
-                                  ? "DeepSeek AI"
-                                  : prov === "huggingface"
-                                    ? "Hugging Face"
-                                    : "Local Llama.cpp";
+                        const provLabel = providerObj.name;
                         return (
                           <div
                             key={prov}
@@ -671,28 +658,20 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = memo(({
                     (s) => s.id === currentSessionId
                   );
                   const sessionTitle = activeSession?.title || "Untitled Chat";
-                  const modelUsed = activeSession?.params?.model || "unknown";
-                  const tempUsed = activeSession?.params?.temperature ?? 0.7;
-                  const messageCount = messages.length;
-                  const timestampStr = new Date().toISOString();
+                  const exportSession: db.ChatSession = activeSession
+                    ? { ...activeSession, title: sessionTitle, messages }
+                    : {
+                        id: currentSessionId || "unsaved-chat",
+                        title: sessionTitle,
+                        messages,
+                        params,
+                        updatedAt: Date.now(),
+                      };
 
-                  let text = "";
-                  if (appSettings.includeExportMetadata !== false) {
-                    text += `---\n`;
-                    text += `app: "LM Workspace"\n`;
-                    text += `title: ${JSON.stringify(sessionTitle)}\n`;
-                    text += `model: "${modelUsed}"\n`;
-                    text += `temperature: ${tempUsed}\n`;
-                    text += `exported_at: "${timestampStr}"\n`;
-                    text += `message_count: ${messageCount}\n`;
-                    text += `---\n\n`;
-                  }
-
-                  text += `# ${sessionTitle}\n\n`;
-                  text += messages
-                    .map((m) => `### ${m.role.toUpperCase()}\n\n${m.content}`)
-                    .join("\n\n---\n\n");
-
+                  const text = buildSessionMarkdownExport(
+                    exportSession,
+                    appSettings.includeExportMetadata !== false
+                  );
                   const blob = new Blob([text], { type: "text/markdown" });
                   triggerBlobDownload(blob, formatWorkspaceExportFilename(sessionTitle, "md"));
                 }}

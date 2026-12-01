@@ -44,10 +44,10 @@ export const getOrCreatePeerIdentity = (): { id: string; name: string; color: st
     return { id: "server", name: "Guest", color: "#8b5cf6" };
   }
   try {
-    let id = localStorage.getItem("uaw-collab-peer-id");
+    let id = sessionStorage.getItem("uaw-collab-peer-id");
     if (!id) {
       id = "peer-" + Math.random().toString(36).substring(2, 9);
-      localStorage.setItem("uaw-collab-peer-id", id);
+      sessionStorage.setItem("uaw-collab-peer-id", id);
     }
     let name = localStorage.getItem("uaw-collab-peer-name");
     if (!name) {
@@ -197,13 +197,17 @@ export function useCollabPresence(
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (event?: CloseEvent) => {
         if (socketRef.current === ws) {
           socketRef.current = null;
         }
         if (!isMountedRef.current) return;
         setIsConnected(false);
         setPeers([]);
+        // Close code 4000 indicates this socket was explicitly superseded/evicted by a newer connection
+        if (event?.code === 4000) {
+          return;
+        }
         reconnectAttemptsRef.current += 1;
         if (!hasOpenedRef.current && reconnectAttemptsRef.current >= 3) {
           return;

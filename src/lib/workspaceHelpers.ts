@@ -562,9 +562,10 @@ export function computeSessionHeaderMetrics(messages: Message[]): SessionHeaderM
 }
 
 export function buildGeminiSDKSnippet(modelId: string, params: GenerationParams): string {
+  const safeStops = Array.isArray(params?.stopSequences) ? params.stopSequences : [];
   const optionalLines = [
     params.systemInstruction ? `    systemInstruction: ${JSON.stringify(params.systemInstruction)},` : "",
-    params.stopSequences.length > 0 ? `    stopSequences: ${JSON.stringify(params.stopSequences)},` : "",
+    safeStops.length > 0 ? `    stopSequences: ${JSON.stringify(safeStops)},` : "",
     params.toolsJson ? `    tools: [{ functionDeclarations: ${params.toolsJson} }],` : "",
   ].filter(Boolean);
 

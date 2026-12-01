@@ -2,10 +2,6 @@ import type { GenerationParams } from "@/services/geminiService";
 
 export const PROVIDERS = [
   { id: "google", name: "Google Gemini" },
-  { id: "openai", name: "OpenAI" },
-  { id: "anthropic", name: "Anthropic Claude" },
-  { id: "deepseek", name: "DeepSeek" },
-  { id: "huggingface", name: "Hugging Face / Open" },
   { id: "llamacpp", name: "Llama.cpp (Local)" },
 ];
 
@@ -68,23 +64,6 @@ export const MODELS = [
   { id: "gemini-pro-latest", name: "Gemini 4 Argon", provider: "google" },
   { id: "gemini-flash-lite-latest", name: "Gemini 3.1 Flash Lite", provider: "google" },
   { id: "gemini-4-carbon", name: "Gemini 4 Carbon", provider: "google" },
-  // OpenAI
-  { id: "gpt-4o", name: "GPT-4o", provider: "openai" },
-  { id: "gpt-4o-mini", name: "GPT-4o Mini", provider: "openai" },
-  { id: "o1", name: "o1 Reasoning", provider: "openai" },
-  { id: "o3-mini", name: "o3-mini Reasoning", provider: "openai" },
-  // Anthropic
-  { id: "claude-3-5-sonnet", name: "Claude 3.5 Sonnet", provider: "anthropic" },
-  { id: "claude-3-5-haiku", name: "Claude 3.5 Haiku", provider: "anthropic" },
-  { id: "claude-3-opus", name: "Claude 3 Opus", provider: "anthropic" },
-  // DeepSeek
-  { id: "deepseek-v3", name: "DeepSeek-V3", provider: "deepseek" },
-  { id: "deepseek-r1", name: "DeepSeek-R1 (Reasoning)", provider: "deepseek" },
-  // Open / Hugging Face (Gemma)
-  { id: "gemma-3n", name: "Gemma 3N", provider: "huggingface" },
-  { id: "gemma-2-27b-it", name: "Gemma 2 27B IT", provider: "huggingface" },
-  { id: "gemma-2-9b-it", name: "Gemma 2 9B IT", provider: "huggingface" },
-  { id: "gemma-2-2b-it", name: "Gemma 2 2B IT", provider: "huggingface" },
   // Llama.cpp Local
   { id: "llamacpp-local", name: "Local Llama.cpp Server", provider: "llamacpp" },
 ];
@@ -219,111 +198,12 @@ export const MODEL_DETAILS: Record<
     desc: "Gemini 4 Carbon — deepest reasoning tier for hardest engineering and research tasks.",
     tags: ["Deep Reasoning", "2M Context", "Gemini 4"],
   },
-  // OpenAI
-  "gpt-4o": {
-    context: "128,000",
-    bestFor: "High-capability multimodal task resolution, logic, and rapid multi-step workflows.",
-    desc: "OpenAI's flagship multimodal model. High intelligence, reliable code generation, and fast responses.",
-    tags: ["Multimodal", "Flagship", "SOTA"],
-  },
-  "gpt-4o-mini": {
-    context: "128,000",
-    bestFor: "Everyday conversations, high-frequency low-complexity requests, and fast automation.",
-    desc: "OpenAI's highly cost-efficient and lightweight smart model.",
-    tags: ["Fast", "Cost-Efficient", "Lightweight"],
-  },
-  o1: {
-    context: "128,000 to 200,000",
-    bestFor: "Advanced math, science, algorithms, and extremely deep coding assignments.",
-    desc: "OpenAI's reasoning model designed to spend more time thinking before answering.",
-    tags: ["Reasoning", "Algorithms", "Deep Compute"],
-  },
-  "o3-mini": {
-    context: "200,000",
-    bestFor: "Fast-reasoning, science, technology, engineering, and programming (STEM).",
-    desc: "OpenAI's latest cost-effective reasoning model. Extremely high rate of correct outputs in coding.",
-    tags: ["Reasoning", "STEM", "Optimized"],
-  },
-  // Anthropic
-  "claude-3-5-sonnet": {
-    context: "200,000",
-    bestFor: "Elite software engineering, complex system architecture design, and nuanced writing.",
-    desc: "Anthropic's industry-leading model, renowned for unmatched coding capabilities and elegant writing.",
-    tags: ["SOTA", "Coding", "Architectural"],
-  },
-  "claude-3-5-haiku": {
-    context: "200,000",
-    bestFor: "Rapid operations, API-driven workflows, and high-quality fast generation.",
-    desc: "Anthropic's fastest model. Delivers intelligence equivalent to previous generation flagships at exceptional speeds.",
-    tags: ["Ultra-Fast", "Nuanced", "Balanced"],
-  },
-  "claude-3-opus": {
-    context: "200,000",
-    bestFor: "Highly complex strategic analysis, mathematical execution, and deep comprehension.",
-    desc: "Anthropic's premier high-complexity model for powerful deep reasoning tasks.",
-    tags: ["Premium", "Deep Reading", "High Logic"],
-  },
-  // DeepSeek
-  "deepseek-v3": {
-    context: "128,000",
-    bestFor: "Cost-efficient flagship general-purpose and specialized coding queries.",
-    desc: "DeepSeek's powerful Mixture of Experts model offering exceptional performance-to-cost metrics.",
-    tags: ["High Capability", "Mixture of Experts", "Efficient"],
-  },
-  "deepseek-r1": {
-    context: "128,000",
-    bestFor: "In-depth reasoning, math, logical deduction, and open source research.",
-    desc: "SOTA open-source reasoning model with complete transparency into the generated thinking chain.",
-    tags: ["Open Weights", "Reasoning", "Thinking Chain"],
-  },
-  // Open / Hugging Face (Gemma)
-  "gemma-3n": {
-    context: "8,192",
-    bestFor: "On-device processing and state-of-the-art open weight reasoning.",
-    desc: "A state-of-the-art multimodal open model built from the same research and technology as Gemini.",
-    tags: ["Open Model", "Multimodal", "Hugging Face"],
-  },
-  "gemma-2-2b-it": {
-    context: "8,192",
-    bestFor: "Lightweight edge deployment, fast text generation.",
-    desc: "The 2 billion parameter instruction-tuned Gemma 2 model.",
-    tags: ["Open Model", "Lightweight", "Hugging Face"],
-  },
-  "gemma-2-9b-it": {
-    context: "8,192",
-    bestFor: "Balanced performance for general text tasks.",
-    desc: "The 9 billion parameter instruction-tuned Gemma 2 model.",
-    tags: ["Open Model", "Balanced", "Hugging Face"],
-  },
-  "gemma-2-27b-it": {
-    context: "8,192",
-    bestFor: "High-capability reasoning in an open weight model.",
-    desc: "The 27 billion parameter instruction-tuned Gemma 2 model.",
-    tags: ["Open Model", "Reasoning", "Hugging Face"],
-  },
-  functiongemma: {
-    context: "8,192",
-    bestFor: "Tool and function calling.",
-    desc: "A fine-tuned Gemma model specialized for function calling and tool use.",
-    tags: ["Open Model", "Tools", "Hugging Face"],
-  },
-  embeddinggemma: {
-    context: "8,192",
-    bestFor: "Text embeddings and semantic search.",
-    desc: "A specialized Gemma model for generating high-quality text embeddings.",
-    tags: ["Open Model", "Embeddings", "Hugging Face"],
-  },
-  paligemma: {
-    context: "8,192",
-    bestFor: "Vision-language tasks and image understanding.",
-    desc: "An open vision-language model for image captioning and visual QA.",
-    tags: ["Open Model", "Vision", "Hugging Face"],
-  },
-  shieldgemma: {
-    context: "8,192",
-    bestFor: "Safety classification and content moderation.",
-    desc: "An open model designed for evaluating AI safety and filtering harmful content.",
-    tags: ["Open Model", "Safety", "Hugging Face"],
+  // Local Llama.cpp
+  "llamacpp-local": {
+    context: "131,072",
+    bestFor: "Private offline inference, custom GGUF models, and local OpenAI-compatible endpoints.",
+    desc: "Local Llama.cpp Server — connects directly to your self-hosted llama-server or LM Studio /v1/chat/completions endpoint.",
+    tags: ["Local", "Offline", "Llama.cpp"],
   },
 };
 

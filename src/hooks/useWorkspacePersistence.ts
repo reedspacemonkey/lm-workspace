@@ -13,7 +13,7 @@ import {
   DEFAULT_GENERATION_PARAMS,
   applyModelSpecificParams,
 } from "../constants/models";
-import { normalizeLegacyModelId, type AppSettings } from "../constants/settings";
+import { normalizeGenerationParams, type AppSettings } from "../constants/settings";
 import { PRESET_PROFILES } from "../constants/presets";
 import { generateTitleWithFormat, type ChatTitlingMode } from "../lib/chatTitle";
 
@@ -109,10 +109,7 @@ export function useWorkspacePersistence(p: UseWorkspacePersistenceParams) {
       setIsEditingTitle(false);
       setMessages(session.messages);
       setDraftContent(session.draftContent || "");
-      setParams({
-        ...session.params,
-        model: normalizeLegacyModelId(session.params.model),
-      });
+      setParams(normalizeGenerationParams(session.params));
       setIsAgenticMode(!!session.isAgentic);
       if (session.isBenchmarkRun) {
         setIsBenchmarking(true);
@@ -169,7 +166,7 @@ export function useWorkspacePersistence(p: UseWorkspacePersistenceParams) {
           const updatedActive = allSessions.find((s) => s.id === id);
           if (updatedActive) {
             setMessages(updatedActive.messages);
-            setParams(updatedActive.params);
+            setParams(normalizeGenerationParams(updatedActive.params));
           }
         }
       } else if (store === "folders") {
@@ -269,7 +266,7 @@ export function useWorkspacePersistence(p: UseWorkspacePersistenceParams) {
     if (profileId && profileId !== "default") {
       const custom = profiles.find((p) => p.id === profileId);
       if (custom) {
-        setParams({ ...custom.params });
+        setParams(normalizeGenerationParams(custom.params));
         return;
       }
       const preset = PRESET_PROFILES.find((p) => p.id === profileId);

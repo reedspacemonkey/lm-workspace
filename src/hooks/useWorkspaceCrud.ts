@@ -9,7 +9,7 @@ import * as db from "../lib/db";
 import { streamChat, type Message, type GenerationParams } from "../services/geminiService";
 import { getModelDisplayName } from "../constants/models";
 import { TAG_PRESETS } from "../constants/presets";
-import type { AppSettings } from "../constants/settings";
+import { normalizeGenerationParams, type AppSettings } from "../constants/settings";
 import {
   generateTitleWithFormat,
   generateScriptTitle,
@@ -227,7 +227,7 @@ export function useWorkspaceCrud({
         id: newSessionId,
         title: `${session.title.replace(" (Combined)", "")} (Combined)`,
         messages: clonedMessages,
-        params: { ...session.params },
+        params: normalizeGenerationParams(session.params),
         updatedAt: Date.now(),
         isBenchmarkRun: false,
       };
@@ -802,7 +802,7 @@ export function useWorkspaceCrud({
         id: crypto.randomUUID(),
         title: `Fork of ${parentSession.title}`,
         messages: newMessages,
-        params: { ...parentSession.params },
+        params: normalizeGenerationParams(parentSession.params),
         updatedAt: Date.now(),
         forkOrigin: {
           parentId: parentSession.id,

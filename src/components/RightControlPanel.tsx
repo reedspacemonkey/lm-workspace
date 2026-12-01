@@ -569,6 +569,7 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
                         }, 30);
                       }}
                       sessions={sessions}
+                      messages={messages}
                       currentSessionId={currentSessionId}
                     />
                   </Suspense>
@@ -1939,26 +1940,31 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
                               <Plus className="w-3 h-3" />
                             </Button>
                           </div>
-                          {params.stopSequences.length > 0 && (
-                            <div className="flex flex-wrap gap-1.5 pt-1">
-                              {params.stopSequences.map((seq) => (
-                                <div
-                                  key={seq}
-                                  className="flex items-center gap-1 bg-primary/10 text-primary px-2 py-0.5 rounded-md text-[11px] font-medium font-mono"
-                                >
-                                  {seq}
-                                  <button
-                                    type="button"
-                                    aria-label={`Remove stop sequence ${seq}`}
-                                    onClick={() => removeStopSequence(seq)}
-                                    className="cursor-pointer"
+                          {(() => {
+                            const safeStopSequences = Array.isArray(params?.stopSequences)
+                              ? params.stopSequences
+                              : [];
+                            return safeStopSequences.length > 0 ? (
+                              <div className="flex flex-wrap gap-1.5 pt-1">
+                                {safeStopSequences.map((seq) => (
+                                  <div
+                                    key={seq}
+                                    className="flex items-center gap-1 bg-primary/10 text-primary px-2 py-0.5 rounded-md text-[11px] font-medium font-mono"
                                   >
-                                    <X className="w-2.5 h-2.5" />
-                                  </button>
-                                </div>
-                              ))}
-                            </div>
-                          )}
+                                    {seq}
+                                    <button
+                                      type="button"
+                                      aria-label={`Remove stop sequence ${seq}`}
+                                      onClick={() => removeStopSequence(seq)}
+                                      className="cursor-pointer"
+                                    >
+                                      <X className="w-2.5 h-2.5" />
+                                    </button>
+                                  </div>
+                                ))}
+                              </div>
+                            ) : null;
+                          })()}
                         </div>
 
                         <div className="pt-2 border-t border-border/40">

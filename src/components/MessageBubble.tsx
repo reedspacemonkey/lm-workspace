@@ -944,24 +944,6 @@ export const MessageBubble = memo(
                         <TooltipContent>Capture to Knowledge Hub</TooltipContent>
                       </Tooltip>
 
-                      {showNotes && (
-                        <Tooltip>
-                          <TooltipTrigger
-                            render={
-                              <button
-                                type="button"
-                                aria-label="Add inline note"
-                                className="h-6 w-6 inline-flex items-center justify-center rounded-md text-muted-foreground hover:text-foreground hover:bg-muted transition-colors cursor-pointer"
-                                onClick={() => setIsAddingNote(true)}
-                              >
-                                <MessageSquareText className="w-3 h-3" />
-                              </button>
-                            }
-                          />
-                          <TooltipContent>Add inline note</TooltipContent>
-                        </Tooltip>
-                      )}
-
                       {onOpenDiff && msg.content.includes("```") && (
                         <Tooltip>
                           <TooltipTrigger

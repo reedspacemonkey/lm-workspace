@@ -75,13 +75,13 @@ describe("P22 Modules: wasmsh Shell, Chat Artifacts Extractor & Model Doc Links"
         {
           id: "u1",
           role: "user",
-          text: "Build a widget and a report",
+          content: "Build a widget and a report",
           timestamp: 100,
         },
         {
           id: "m1",
           role: "model",
-          text: [
+          content: [
             '<artifact title="Metrics Card" type="html"><div class="p-4">v1</div></artifact>',
             "",
             "```python",
@@ -95,7 +95,7 @@ describe("P22 Modules: wasmsh Shell, Chat Artifacts Extractor & Model Doc Links"
         {
           id: "m2",
           role: "model",
-          text: '<artifact title="Metrics Card" type="html"><div class="p-4">v2</div></artifact>',
+          content: '<artifact title="Metrics Card" type="html"><div class="p-4">v2</div></artifact>',
           timestamp: 300,
         },
       ],

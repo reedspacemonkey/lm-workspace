@@ -5,6 +5,7 @@ import * as db from "@/lib/db";
 import { parseWorkspaceBackupJson } from "@/lib/workspaceHelpers";
 import { triggerBlobDownload } from "@/lib/workspaceArchive";
 import { toast } from "sonner";
+import { DEFAULT_APP_SETTINGS, type AppSettings } from "@/constants/settings";
 
 const StorageHealthMonitor = lazy(() =>
   import("./StorageHealthMonitor").then((m) => ({
@@ -21,7 +22,7 @@ interface SettingsDataSectionProps {
   setKnowledge: (k: db.KnowledgeItem[]) => void;
   profiles: db.Profile[];
   setProfiles: (p: db.Profile[]) => void;
-  setAppSettings: (s: any) => void;
+  setAppSettings: (s: AppSettings) => void;
   downloadFolderAsZip: () => void;
   onCloseDialog: () => void;
 }
@@ -217,17 +218,9 @@ export const SettingsDataSection: React.FC<SettingsDataSectionProps> = memo(
               className="w-full justify-start px-3 py-5 h-auto text-destructive hover:bg-destructive/10 cursor-pointer"
               onClick={() => {
                 setAppSettings({
-                  simplePlugAndPlayMode: false,
-                  showFocusRing: false,
-                  autoRefactorAgent: false,
-                  sidebarExpandWidth: 11,
-                  exclusiveSidebars: true,
-                  _migratedExclusiveTrue: true,
-                  includeExportMetadata: true,
-                  showPdfAndPrint: true,
-                  hideMoreExportUtility: false,
-                  enableInlineNotes: false,
-                  requireToolApproval: true,
+                  ...DEFAULT_APP_SETTINGS,
+                  customApiAddons: [],
+                  mcpServers: [],
                 });
                 toast.success(
                   "Settings have been successfully reset to defaults!"

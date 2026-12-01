@@ -130,22 +130,22 @@ export const ArtifactRenderer = memo(function ArtifactRenderer({
   };
 
   return (
-    <div className="flex flex-col h-full bg-background relative overflow-hidden">
-      <div className="flex items-center justify-between p-2 border-b border-border/50 shrink-0 bg-muted/10 gap-2">
-        <div className="flex items-center gap-1 bg-muted/30 p-1 rounded-lg border border-border/40">
+    <div className="@container flex flex-col h-full bg-background relative overflow-hidden">
+      <div className="flex flex-wrap items-center justify-between p-2 border-b border-border/50 shrink-0 bg-muted/10 gap-1.5 min-w-0">
+        <div className="flex items-center gap-0.5 bg-muted/30 p-0.5 rounded-lg border border-border/40 min-w-0 overflow-x-auto scrollbar-none">
           {hasPreviewSurface && (
             <>
               <button
                 type="button"
                 onClick={() => setActiveTab("preview")}
-                className={`px-2.5 py-1 text-xs font-medium rounded-sm whitespace-nowrap shrink-0 transition-colors cursor-pointer ${activeTab === "preview" ? "bg-background shadow-xs text-foreground" : "text-muted-foreground hover:text-foreground"}`}
+                className={`px-2 py-1 text-xs font-medium rounded-sm whitespace-nowrap shrink-0 transition-colors cursor-pointer ${activeTab === "preview" ? "bg-background shadow-xs text-foreground" : "text-muted-foreground hover:text-foreground"}`}
               >
                 <span className="flex items-center gap-1.5"><Play className="w-3 h-3" /> {isGraphArtifact ? "Graph" : "Preview"}</span>
               </button>
               <button
                 type="button"
                 onClick={() => setActiveTab("split")}
-                className={`px-2.5 py-1 text-xs font-medium rounded-sm whitespace-nowrap shrink-0 transition-colors cursor-pointer ${activeTab === "split" ? "bg-background shadow-xs text-foreground" : "text-muted-foreground hover:text-foreground"}`}
+                className={`px-2 py-1 text-xs font-medium rounded-sm whitespace-nowrap shrink-0 transition-colors cursor-pointer ${activeTab === "split" ? "bg-background shadow-xs text-foreground" : "text-muted-foreground hover:text-foreground"}`}
               >
                 <span className="flex items-center gap-1.5"><Columns2 className="w-3 h-3" /> Split</span>
               </button>
@@ -155,7 +155,7 @@ export const ArtifactRenderer = memo(function ArtifactRenderer({
             <button
               type="button"
               onClick={() => setActiveTab("terminal")}
-              className={`px-2.5 py-1 text-xs font-medium rounded-sm whitespace-nowrap shrink-0 transition-colors cursor-pointer ${activeTab === "terminal" ? "bg-background shadow-xs text-foreground" : "text-muted-foreground hover:text-foreground"}`}
+              className={`px-2 py-1 text-xs font-medium rounded-sm whitespace-nowrap shrink-0 transition-colors cursor-pointer ${activeTab === "terminal" ? "bg-background shadow-xs text-foreground" : "text-muted-foreground hover:text-foreground"}`}
             >
               <span className="flex items-center gap-1.5"><Terminal className="w-3 h-3" /> Terminal</span>
             </button>
@@ -163,13 +163,13 @@ export const ArtifactRenderer = memo(function ArtifactRenderer({
           <button
             type="button"
             onClick={() => setActiveTab("code")}
-            className={`px-2.5 py-1 text-xs font-medium rounded-sm whitespace-nowrap shrink-0 transition-colors cursor-pointer ${activeTab === "code" || (!hasPreviewSurface && !isNodeArtifact) ? "bg-background shadow-xs text-foreground" : "text-muted-foreground hover:text-foreground"}`}
+            className={`px-2 py-1 text-xs font-medium rounded-sm whitespace-nowrap shrink-0 transition-colors cursor-pointer ${activeTab === "code" || (!hasPreviewSurface && !isNodeArtifact) ? "bg-background shadow-xs text-foreground" : "text-muted-foreground hover:text-foreground"}`}
           >
             <span className="flex items-center gap-1.5"><Code2 className="w-3 h-3" /> {isGraphArtifact ? "JSON" : "Code"}</span>
           </button>
         </div>
 
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex items-center gap-1 shrink-0 ml-auto">
           {isEdited && (
             <Tooltip>
               <TooltipTrigger
@@ -198,6 +198,7 @@ export const ArtifactRenderer = memo(function ArtifactRenderer({
                     type="button"
                     variant="outline"
                     size="sm"
+                    aria-label="Apply to Draft"
                     className="h-7 text-xs gap-1 px-2 whitespace-nowrap shrink-0 bg-background/50 hover:bg-background border-border/50 text-foreground"
                     onClick={() => {
                       onApplyDraft(editableCode);
@@ -205,7 +206,7 @@ export const ArtifactRenderer = memo(function ArtifactRenderer({
                     }}
                   >
                     <Check className="w-3.5 h-3.5 text-emerald-500" />
-                    <span className="hidden sm:inline">Apply to Draft</span>
+                    <span className="hidden @[480px]:inline">Apply to Draft</span>
                   </Button>
                 }
               />
@@ -221,11 +222,12 @@ export const ArtifactRenderer = memo(function ArtifactRenderer({
                     type="button"
                     variant="outline"
                     size="sm"
-                    className="h-7 text-xs gap-1.5 px-2 whitespace-nowrap shrink-0 bg-background/50 hover:bg-background border-primary/30 text-foreground mr-1"
+                    aria-label="Review Diff"
+                    className="h-7 text-xs gap-1.5 px-2 whitespace-nowrap shrink-0 bg-background/50 hover:bg-background border-primary/30 text-foreground"
                     onClick={() => setIsDiffOpen(true)}
                   >
                     <GitPullRequest className="w-3.5 h-3.5 text-primary" />
-                    <span className="hidden md:inline">Review Diff</span>
+                    <span className="hidden @[540px]:inline">Review Diff</span>
                   </Button>
                 }
               />

@@ -10,11 +10,10 @@ UAW communicates through its Express backend proxy (`server.ts`) using Google's 
 2. **Gemini 4 Argon (`gemini-pro-latest` -> `gemini-4-argon`)**: Flagship intelligence tier. 2M token context window, deep reasoning, and complex architectural code generation.
 3. **Gemini 3.1 Flash Lite (`gemini-flash-lite-latest` -> `gemini-3.1-flash-lite`)**: High-throughput, ultra-low latency tier with minimal/low/medium/high thinking support and automatic quota fallback escalation.
 4. **Gemini 4 Carbon (`gemini-4-carbon`)** & **Open Gemma (`gemma-4-31b-it`, `gemma-4-26b-a4b-it`, `gemma-3n`, `gemma-2-*`)**.
-5. **Multi-Provider Hub (Proxied / Local)**:
-   - OpenAI (`gpt-4o`, `gpt-4o-mini`, `o1`, `o3-mini`)
-   - Anthropic (`claude-3-5-sonnet`, `claude-3-5-haiku`, `claude-3-opus`)
-   - DeepSeek (`deepseek-v3`, `deepseek-r1`)
-   - Local Llama.cpp (`llamacpp-local`) via OpenAI-compatible `/v1/chat/completions` endpoint
+5. **Configured Live Backends Only (`PROVIDERS` in `src/constants/models.ts`)**:
+   - **Google Gemini (`google`)**: Server-proxied via `server.ts` using `@google/genai`.
+   - **Llama.cpp (Local) (`llamacpp`, `llamacpp-local`)**: Direct local OpenAI-compatible `/v1/chat/completions` streaming endpoint.
+   - Unconfigured external provider stubs (OpenAI, Anthropic, DeepSeek, Hugging Face) have been removed from the model catalog and client service; legacy/unconfigured model IDs fail explicitly rather than emitting simulated text.
 
 ### Thinking Model Architecture
 Thinking is handled intrinsically as a core model configuration rather than an artificial add-on capability:
