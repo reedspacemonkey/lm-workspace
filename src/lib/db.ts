@@ -1,7 +1,7 @@
 import { openDB, IDBPDatabase } from 'idb';
 
 const DB_NAME = 'uaw-db';
-const DB_VERSION = 5;
+const DB_VERSION = 6;
 
 let syncChannel: BroadcastChannel | null = null;
 export const getSyncChannel = (): BroadcastChannel | null => {
@@ -162,6 +162,23 @@ export interface VectorMetaRecord {
   updatedAt: number;
 }
 
+export interface WorkspaceVfsNodeRecord {
+  path: string;
+  type: 'file' | 'dir';
+  content?: string;
+  updatedAt: number;
+}
+
+export interface GitRepoStateRecord {
+  id: string;
+  head: string;
+  branches: Record<string, string>;
+  commits: Record<string, any>;
+  blobs: Record<string, string>;
+  workingFiles: Record<string, string>;
+  updatedAt: number;
+}
+
 interface UAWSchema {
   sessions: {
     key: string;
@@ -194,9 +211,18 @@ interface UAWSchema {
     key: string;
     value: VectorMetaRecord;
   };
+  workspace_vfs: {
+    key: string;
+    value: WorkspaceVfsNodeRecord;
+  };
+  git_repos: {
+    key: string;
+    value: GitRepoStateRecord;
+  };
 }
 
 let dbPromise: Promise<IDBPDatabase<UAWSchema>> | null = null;
+let activeDb: IDBPDatabase<UAWSchema> | null = null;
 
 export const getDB = () => {
   if (!dbPromise) {
@@ -239,7 +265,37 @@ export const getDB = () => {
         if (!db.objectStoreNames.contains('vector_meta')) {
           db.createObjectStore('vector_meta', { keyPath: 'id' });
         }
+
+        if (!db.objectStoreNames.contains('workspace_vfs')) {
+          db.createObjectStore('workspace_vfs', { keyPath: 'path' });
+        }
+
+        if (!db.objectStoreNames.contains('git_repos')) {
+          db.createObjectStore('git_repos', { keyPath: 'id' });
+        }
       },
+      blocking(_currentVersion, _blockedVersion, event) {
+        try {
+          activeDb?.close();
+        } catch {
+          // Ignore close errors if connection is already closing
+        }
+        try {
+          const targetDb = event?.target as IDBDatabase | null | undefined;
+          targetDb?.close?.();
+        } catch {
+          // Ignore close errors if connection is already closing
+        }
+        activeDb = null;
+        dbPromise = null;
+      },
+      terminated() {
+        activeDb = null;
+        dbPromise = null;
+      },
+    }).then((db) => {
+      activeDb = db;
+      return db;
     });
   }
   return dbPromise;
@@ -251,6 +307,7 @@ const executeDB = async <T>(operation: (db: IDBPDatabase<UAWSchema>) => Promise<
     return await operation(db);
   } catch (err: any) {
     console.error("IndexedDB operation failed, attempting to reconnect", err);
+    activeDb = null;
     dbPromise = null; // force reconnection
     try {
       const db = await getDB();
@@ -277,21 +334,49 @@ export const getSessions = async () => {
 
 const deleteVectorChunksBySourceInTx = async (
   db: IDBPDatabase<UAWSchema>,
-  sourceId: string
+  sourceId: string,
+  sourceType?: 'knowledge' | 'session' | 'doc'
 ) => {
   const tx = db.transaction('vector_chunks', 'readwrite');
   const index = tx.store.index('by-source');
-  let cursor = await index.openKeyCursor(sourceId);
+  let cursor = await index.openCursor(sourceId);
   while (cursor) {
-    await tx.store.delete(cursor.primaryKey);
+    if (!sourceType || cursor.value.sourceType === sourceType) {
+      await cursor.delete();
+    }
     cursor = await cursor.continue();
   }
   await tx.done;
 };
 
-export const deleteVectorChunksBySource = async (sourceId: string) => {
+export const deleteVectorChunksBySource = async (
+  sourceId: string,
+  sourceType?: 'knowledge' | 'session' | 'doc'
+) => {
   await executeDB(async (db) => {
-    await deleteVectorChunksBySourceInTx(db, sourceId);
+    await deleteVectorChunksBySourceInTx(db, sourceId, sourceType);
+  });
+};
+
+export const upsertVectorChunksForSource = async (
+  sourceType: 'knowledge' | 'session' | 'doc',
+  sourceId: string,
+  chunks: StoredVectorChunk[]
+) => {
+  await executeDB(async (db) => {
+    const tx = db.transaction('vector_chunks', 'readwrite');
+    const index = tx.store.index('by-source');
+    let cursor = await index.openCursor(sourceId);
+    while (cursor) {
+      if (cursor.value.sourceType === sourceType) {
+        await cursor.delete();
+      }
+      cursor = await cursor.continue();
+    }
+    for (const chunk of chunks) {
+      await tx.store.put(chunk);
+    }
+    await tx.done;
   });
 };
 
@@ -358,10 +443,25 @@ export const getFolders = async () => {
 };
 
 export const deleteFolder = async (id: string) => {
+  let updatedAnySession = false;
   await executeDB(async (db) => {
-    await db.delete('folders', id);
+    const tx = db.transaction(['folders', 'sessions'], 'readwrite');
+    await tx.objectStore('folders').delete(id);
+    const folderIndex = tx.objectStore('sessions').index('by-folder');
+    let cursor = await folderIndex.openCursor(id);
+    while (cursor) {
+      const nextSession: ChatSession = { ...cursor.value };
+      delete nextSession.folderId;
+      await cursor.update(nextSession);
+      updatedAnySession = true;
+      cursor = await cursor.continue();
+    }
+    await tx.done;
   });
   broadcastUpdate('folders', id);
+  if (updatedAnySession) {
+    broadcastUpdate('sessions');
+  }
 };
 
 export const saveProject = async (project: Project) => {
@@ -424,6 +524,47 @@ export const saveVectorMeta = async (meta: VectorMetaRecord) => {
 export const getVectorMeta = async (id = 'active'): Promise<VectorMetaRecord | undefined> => {
   return executeDB(async (db) => {
     return db.get('vector_meta', id);
+  });
+};
+
+export const getWorkspaceVfsNodes = async (): Promise<WorkspaceVfsNodeRecord[]> => {
+  return executeDB(async (db) => {
+    return db.getAll('workspace_vfs');
+  });
+};
+
+export const saveWorkspaceVfsNodes = async (nodes: WorkspaceVfsNodeRecord[]) => {
+  await executeDB(async (db) => {
+    const tx = db.transaction('workspace_vfs', 'readwrite');
+    await tx.store.clear();
+    for (const node of nodes) {
+      await tx.store.put(node);
+    }
+    await tx.done;
+  });
+};
+
+export const getGitRepo = async (id: string): Promise<GitRepoStateRecord | undefined> => {
+  return executeDB(async (db) => {
+    return db.get('git_repos', id);
+  });
+};
+
+export const getAllGitRepos = async (): Promise<GitRepoStateRecord[]> => {
+  return executeDB(async (db) => {
+    return db.getAll('git_repos');
+  });
+};
+
+export const saveGitRepo = async (repo: GitRepoStateRecord) => {
+  await executeDB(async (db) => {
+    await db.put('git_repos', repo);
+  });
+};
+
+export const deleteGitRepo = async (id: string) => {
+  await executeDB(async (db) => {
+    await db.delete('git_repos', id);
   });
 };
 

@@ -12,6 +12,7 @@ import {
   RefreshCw,
   Settings,
   Sparkles,
+  Terminal,
   Trash2,
   Variable,
   Wand2,
@@ -141,6 +142,8 @@ export const BASE_SLASH_COMMANDS = [
   { command: "/loop", label: "Autonomous Self-Heal Loop", description: "Toggle autonomous agentic self-healing reflection loop.", icon: RefreshCw, isSystem: true, isPrimary: false, aliases: ["loop", "selfheal", "heal", "autoretry", "agentic"] },
   { command: "/diff", label: "Diff & Patch Review", description: "Side-by-side and unified diff review between draft and refactorings.", icon: GitPullRequest, isSystem: true, isPrimary: false, aliases: ["diff", "patch", "compare", "changes", "review"] },
   { command: "/trace", label: "Agent Trace Inspector", description: "Open agent execution waterfall and tool trajectory inspector.", icon: Workflow, isSystem: true, isPrimary: false, aliases: ["trace", "waterfall", "spans", "telemetry", "inspector"] },
+  { command: "/artifacts", label: "Open Artifacts", description: "Open Chat Artifacts, Canvas, LaTeX & Git workstation.", icon: FileText, isSystem: true, isPrimary: false, aliases: ["artifact", "canvas", "doc", "latex"] },
+  { command: "/lab", label: "Open Lab", description: "Open Sandbox Terminal, Files & Unified Web Reader.", icon: Terminal, isSystem: true, isPrimary: false, aliases: ["sandbox", "terminal", "wasmsh", "files"] },
   { command: "/git", label: "In-Browser Git VCS", description: "Inspect local Git commit history, branches, and working tree snapshots.", icon: GitBranch, isSystem: true, isPrimary: false, aliases: ["git", "vcs", "commit", "branch", "repo"] },
   { command: "/settings", label: "Settings", description: "Configure model parameters, sidebars, and shortcuts.", icon: Settings, isSystem: true, isPrimary: false, aliases: ["config", "shortcuts", "preferences", "model"] },
 ];

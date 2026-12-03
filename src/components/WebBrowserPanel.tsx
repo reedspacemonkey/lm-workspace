@@ -7,6 +7,7 @@ import { isSafeHttpUrl } from "@/lib/serverSecurity";
 import { copyToClipboard, readBoundedResponseText } from "@/lib/utils";
 
 interface WebBrowserPanelProps {
+  pendingNavigation?: { url: string; nonce: number } | null;
   onImportContent?: (title: string, url: string, content: string) => void;
   onInsertToPrompt?: (text: string) => void;
 }
@@ -26,12 +27,19 @@ interface SearchResult {
   snippet: string;
 }
 
-export function WebBrowserPanel({ onImportContent, onInsertToPrompt }: WebBrowserPanelProps) {
+export function WebBrowserPanel({
+  pendingNavigation,
+  onImportContent,
+  onInsertToPrompt,
+}: WebBrowserPanelProps) {
   const [urlInput, setUrlInput] = useState("");
   const [currentUrl, setCurrentUrl] = useState("");
-  const [history, setHistory] = useState<string[]>([]);
-  const [historyIndex, setHistoryIndex] = useState(-1);
+  const [navHistory, setNavHistory] = useState<{ items: string[]; index: number }>({
+    items: [],
+    index: -1,
+  });
   const [viewMode, setViewMode] = useState<"reader" | "live">("reader");
+  const [liveFrameBlocked, setLiveFrameBlocked] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [scrapedContent, setScrapedContent] = useState<string>("");
   const [scrapedTitle, setScrapedTitle] = useState("");
@@ -85,10 +93,19 @@ export function WebBrowserPanel({ onImportContent, onInsertToPrompt }: WebBrowse
 
     setIsLoading(true);
     setSearchResults([]);
-    setScrapedContent("Scraping and parsing index contents (CORS-Proxy fallback)...");
+    setScrapedContent("Scraping and parsing index contents via safe reader proxy...");
     try {
       let text = "";
+      let isSameOrigin = false;
       try {
+        if (typeof window !== "undefined") {
+          isSameOrigin = new URL(urlToScrape).origin === window.location.origin;
+        }
+      } catch {
+        isSameOrigin = false;
+      }
+
+      if (isSameOrigin) {
         const res = await fetch(urlToScrape, { signal: controller.signal });
         if (res.ok) {
           text = await readBoundedResponseText(res, 1024 * 1024);
@@ -96,11 +113,7 @@ export function WebBrowserPanel({ onImportContent, onInsertToPrompt }: WebBrowse
           await res.body?.cancel?.().catch(() => {});
           throw new Error(`Direct fetch status: ${res.status}`);
         }
-      } catch (corsErr: any) {
-        if (controller.signal.aborted || corsErr?.name === "AbortError") {
-          return;
-        }
-        // Fallback to proxy
+      } else {
         const proxyUrl = `https://api.allorigins.win/get?url=${encodeURIComponent(urlToScrape)}`;
         const proxyRes = await fetch(proxyUrl, { signal: controller.signal });
         if (proxyRes.ok) {
@@ -109,7 +122,7 @@ export function WebBrowserPanel({ onImportContent, onInsertToPrompt }: WebBrowse
           text = typeof json?.contents === "string" ? json.contents.slice(0, 1024 * 1024) : "";
         } else {
           await proxyRes.body?.cancel?.().catch(() => {});
-          throw new Error("Unable to bypass CORS using AllOrigins proxy.");
+          throw new Error("Unable to retrieve page via reader proxy.");
         }
       }
       if (controller.signal.aborted || seq !== scrapeSeqRef.current) return;
@@ -226,21 +239,37 @@ export function WebBrowserPanel({ onImportContent, onInsertToPrompt }: WebBrowse
 
       setUrlInput(formattedUrl);
       setCurrentUrl(formattedUrl);
+      setLiveFrameBlocked(false);
 
-      setHistory((prevHistory) => {
-        const nextHistory = prevHistory.slice(0, historyIndex + 1);
-        nextHistory.push(formattedUrl);
-        setHistoryIndex(nextHistory.length - 1);
-        return nextHistory;
+      setNavHistory((prev) => {
+        const nextItems = prev.items.slice(0, prev.index + 1);
+        nextItems.push(formattedUrl);
+        return {
+          items: nextItems,
+          index: nextItems.length - 1,
+        };
       });
 
       await scrapeUrl(formattedUrl);
     },
-    [historyIndex, scrapeUrl]
+    [scrapeUrl]
   );
 
   const navigateToRef = useRef(navigateTo);
   navigateToRef.current = navigateTo;
+  const lastHandledNonceRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (
+      pendingNavigation?.url &&
+      pendingNavigation.nonce !== lastHandledNonceRef.current
+    ) {
+      lastHandledNonceRef.current = pendingNavigation.nonce;
+      setViewMode("live");
+      setLiveFrameBlocked(false);
+      void navigateToRef.current(pendingNavigation.url);
+    }
+  }, [pendingNavigation]);
 
   useEffect(() => {
     const handleNavigateBrowser = (e: Event) => {
@@ -256,36 +285,42 @@ export function WebBrowserPanel({ onImportContent, onInsertToPrompt }: WebBrowse
   }, []);
 
   const handleGoBack = () => {
-    if (historyIndex > 0) {
-      const prevIdx = historyIndex - 1;
-      setHistoryIndex(prevIdx);
-      const url = history[prevIdx];
-      setUrlInput(url);
-      setCurrentUrl(url);
-      if (url) {
-        void scrapeUrl(url);
-      } else {
-        scrapeAbortRef.current?.abort();
-        scrapeSeqRef.current++;
-        setIsLoading(false);
-      }
+    if (navHistory.index <= 0) return;
+    const prevIdx = navHistory.index - 1;
+    const url = navHistory.items[prevIdx] ?? "";
+    setNavHistory((prev) => ({ ...prev, index: prevIdx }));
+    setLiveFrameBlocked(false);
+    setUrlInput(url);
+    setCurrentUrl(url);
+    if (url) {
+      void scrapeUrl(url);
+    } else {
+      scrapeAbortRef.current?.abort();
+      scrapeSeqRef.current++;
+      setIsLoading(false);
+      setScrapedContent("");
+      setScrapedTitle("");
+      setSearchResults([]);
     }
   };
 
   const handleGoForward = () => {
-    if (historyIndex < history.length - 1) {
-      const nextIdx = historyIndex + 1;
-      setHistoryIndex(nextIdx);
-      const url = history[nextIdx];
-      setUrlInput(url);
-      setCurrentUrl(url);
-      if (url) {
-        void scrapeUrl(url);
-      } else {
-        scrapeAbortRef.current?.abort();
-        scrapeSeqRef.current++;
-        setIsLoading(false);
-      }
+    if (navHistory.index >= navHistory.items.length - 1) return;
+    const nextIdx = navHistory.index + 1;
+    const url = navHistory.items[nextIdx] ?? "";
+    setNavHistory((prev) => ({ ...prev, index: nextIdx }));
+    setLiveFrameBlocked(false);
+    setUrlInput(url);
+    setCurrentUrl(url);
+    if (url) {
+      void scrapeUrl(url);
+    } else {
+      scrapeAbortRef.current?.abort();
+      scrapeSeqRef.current++;
+      setIsLoading(false);
+      setScrapedContent("");
+      setScrapedTitle("");
+      setSearchResults([]);
     }
   };
 
@@ -293,15 +328,20 @@ export function WebBrowserPanel({ onImportContent, onInsertToPrompt }: WebBrowse
     scrapeAbortRef.current?.abort();
     scrapeSeqRef.current++;
     setIsLoading(false);
+    setLiveFrameBlocked(false);
     setUrlInput("");
     setCurrentUrl("");
     setScrapedContent("");
     setScrapedTitle("");
     setSearchResults([]);
-    const nextHistory = history.slice(0, historyIndex + 1);
-    nextHistory.push("");
-    setHistory(nextHistory);
-    setHistoryIndex(nextHistory.length - 1);
+    setNavHistory((prev) => {
+      const nextItems = prev.items.slice(0, prev.index + 1);
+      nextItems.push("");
+      return {
+        items: nextItems,
+        index: nextItems.length - 1,
+      };
+    });
   };
 
   const handleCopy = async () => {
@@ -388,7 +428,7 @@ export function WebBrowserPanel({ onImportContent, onInsertToPrompt }: WebBrowse
             size="icon"
             className="h-7 w-7 rounded-lg shrink-0"
             onClick={handleGoBack}
-            disabled={historyIndex <= 0}
+            disabled={navHistory.index <= 0}
             title="Go Back"
             aria-label="Browser back"
           >
@@ -400,7 +440,7 @@ export function WebBrowserPanel({ onImportContent, onInsertToPrompt }: WebBrowse
             size="icon"
             className="h-7 w-7 rounded-lg shrink-0"
             onClick={handleGoForward}
-            disabled={historyIndex >= history.length - 1}
+            disabled={navHistory.index >= navHistory.items.length - 1}
             title="Go Forward"
             aria-label="Browser forward"
           >
@@ -593,29 +633,29 @@ export function WebBrowserPanel({ onImportContent, onInsertToPrompt }: WebBrowse
                     No matching bookmarks found.
                   </div>
                 ) : (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-[220px] overflow-y-auto pr-0.5 scrollbar-custom">
+                  <div className="grid grid-cols-1 gap-1.5 max-h-[280px] overflow-y-auto pr-0.5 scrollbar-custom">
                     {filteredBookmarks.map((bookmark) => (
                       <div
                         key={bookmark.url}
-                        className="group flex items-center justify-between p-2 rounded-xl bg-background hover:bg-muted/30 border border-border/10 hover:border-border/30 transition-all text-left duration-200 relative cursor-pointer"
-                        onClick={() => navigateTo(bookmark.url)}
+                        className="group flex items-center gap-1 rounded-xl bg-background hover:bg-muted/30 border border-border/15 hover:border-border/35 transition-all duration-150 pr-1.5 min-w-0"
                       >
-                        <div className="flex items-center gap-2 min-w-0 flex-1">
+                        <button
+                          type="button"
+                          onClick={() => navigateTo(bookmark.url)}
+                          className="flex items-center gap-2 min-w-0 flex-1 p-2 text-left rounded-l-xl cursor-pointer focus-visible:outline-none focus-visible:ring-0"
+                        >
                           <span className="text-xs shrink-0 select-none">{bookmark.icon}</span>
                           <div className="min-w-0 flex-1">
                             <div className="font-semibold text-[11px] text-foreground truncate">{bookmark.name}</div>
                             <div className="text-[11px] text-muted-foreground truncate font-mono">{bookmark.url.replace(/^https?:\/\//i, "")}</div>
                           </div>
-                        </div>
+                        </button>
 
-                        {/* Delete bookmark button */}
+                        {/* Sibling delete bookmark button (no overlapping hitboxes) */}
                         <button
                           type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleDeleteBmark(bookmark.url);
-                          }}
-                          className="h-5 w-5 rounded-lg flex items-center justify-center text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-colors opacity-0 group-hover:opacity-100 cursor-pointer shrink-0 ml-1.5"
+                          onClick={() => handleDeleteBmark(bookmark.url)}
+                          className="h-6 w-6 rounded-lg inline-flex items-center justify-center text-muted-foreground/75 hover:text-destructive hover:bg-destructive/10 transition-colors cursor-pointer shrink-0"
                           title="Delete bookmark"
                           aria-label={`Delete bookmark ${bookmark.name}`}
                         >
@@ -634,16 +674,57 @@ export function WebBrowserPanel({ onImportContent, onInsertToPrompt }: WebBrowse
           </div>
         ) : viewMode === "live" ? (
           <div className="w-full h-full relative flex flex-col">
-            <div className="bg-amber-500/10 text-amber-600 dark:text-amber-400 p-1 text-[11px] text-center border-b border-amber-500/20 py-1.5 shrink-0">
-              ⚠️ Many top sites block rendering in frames. Toggle to **Reader Mode** if blank.
+            <div className="bg-amber-500/10 text-amber-700 dark:text-amber-300 px-2.5 py-1.5 text-[11px] flex flex-wrap items-center justify-between gap-1.5 border-b border-amber-500/20 shrink-0">
+              <span className="min-w-0">
+                COEP / X-Frame-Options may block external embeds.
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setViewMode("reader");
+                  setLiveFrameBlocked(false);
+                  void scrapeUrl(currentUrl);
+                }}
+                className="px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-800 dark:text-amber-200 font-semibold transition-colors cursor-pointer shrink-0"
+              >
+                Switch to Reader Mode
+              </button>
             </div>
-            <iframe
-              id="webBrowserIframe"
-              src={isSafeHttpUrl(currentUrl) ? currentUrl : "about:blank"}
-              className="flex-1 w-full bg-white h-full border-0"
-              sandbox="allow-same-origin allow-scripts allow-popups allow-forms"
-              referrerPolicy="no-referrer"
-            />
+            {liveFrameBlocked ? (
+              <div className="flex-1 flex flex-col items-center justify-center p-6 text-center gap-3 bg-muted/10">
+                <p className="text-xs text-muted-foreground max-w-xs leading-relaxed">
+                  This site refused embedded framing under browser COEP or X-Frame-Options policies.
+                </p>
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => {
+                    setViewMode("reader");
+                    setLiveFrameBlocked(false);
+                    void scrapeUrl(currentUrl);
+                  }}
+                  className="h-7 text-xs"
+                >
+                  Open in Reader Mode
+                </Button>
+              </div>
+            ) : (
+              <iframe
+                id="webBrowserIframe"
+                ref={(el) => {
+                  if (el) {
+                    el.setAttribute("credentialless", "");
+                  }
+                }}
+                {...({ credentialless: "" } as Record<string, string>)}
+                src={isSafeHttpUrl(currentUrl) ? currentUrl : "about:blank"}
+                onError={() => setLiveFrameBlocked(true)}
+                className="flex-1 w-full bg-white h-full border-0"
+                sandbox="allow-same-origin allow-scripts allow-popups allow-forms"
+                referrerPolicy="no-referrer"
+                title="Web Browser Live Frame"
+              />
+            )}
           </div>
         ) : searchResults.length > 0 ? (
           <div className="p-3 h-full overflow-y-auto flex flex-col justify-between scrollbar-custom">
@@ -758,6 +839,7 @@ export function WebBrowserPanel({ onImportContent, onInsertToPrompt }: WebBrowse
                 <div className="flex gap-2">
                   {onInsertToPrompt && (
                     <Button
+                      type="button"
                       onClick={() => {
                         onInsertToPrompt(`[Source Context: ${scrapedTitle || "Scraped URL"}](${currentUrl})\n\n${scrapedContent.substring(0, 2000)}...`);
                         toast.success("Quote chunk inserted in chat prompt!");
@@ -771,6 +853,7 @@ export function WebBrowserPanel({ onImportContent, onInsertToPrompt }: WebBrowse
                   )}
                   
                   <Button
+                    type="button"
                     onClick={handleCopy}
                     variant="outline"
                     size="sm"

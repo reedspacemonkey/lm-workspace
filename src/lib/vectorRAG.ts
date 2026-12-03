@@ -9,6 +9,8 @@ import {
   ChatSession,
   StoredVectorChunk,
   saveVectorChunks,
+  upsertVectorChunksForSource,
+  deleteVectorChunksBySource,
   getVectorChunks,
   clearVectorChunks,
   saveVectorMeta,
@@ -528,20 +530,23 @@ function computeKnowledgeSignature(item: KnowledgeItem): string {
   return `${item.createdAt || 0}:${body.length}:${hashString(body, 7).toString(36)}`;
 }
 
-function computeSessionSignature(session: ChatSession): string {
+export function computeSessionSignature(session: ChatSession): string {
   const msgs = session.messages || [];
   let len = 0;
-  let digest = hashString(session.title || "", 19);
-  for (let i = 0; i < msgs.length - 1; i++) {
-    const u = msgs[i];
-    const a = msgs[i + 1];
-    if (u.role === "user" && a.role === "model" && a.content) {
-      const pairLen = u.content.length + a.content.length;
-      len += pairLen;
-      digest = (digest * 31 + pairLen + a.content.charCodeAt(0) + (a.content.charCodeAt(a.content.length - 1) || 0)) >>> 0;
-    }
+  let digest = hashString(`${session.id || ""}\n${session.title || ""}`, 19);
+  for (let i = 0; i < msgs.length; i++) {
+    const m = msgs[i];
+    const content = typeof m.content === "string" ? m.content : "";
+    len += content.length;
+    const roleTag = m.role === "model" ? 2 : 1;
+    const ts =
+      typeof m.timestamp === "number" && Number.isFinite(m.timestamp)
+        ? m.timestamp
+        : 0;
+    const contentHash = hashString(content, (i % 7) + 1);
+    digest = (Math.imul(digest ^ roleTag, 16777619) ^ contentHash ^ (ts >>> 0)) >>> 0;
   }
-  return `${session.updatedAt || 0}:${msgs.length}:${len}:${digest.toString(36)}`;
+  return `${msgs.length}:${len}:${digest.toString(36)}`;
 }
 
 class InMemoryVectorIndex {
@@ -701,12 +706,8 @@ class InMemoryVectorIndex {
     return this.hydrationPromise;
   }
 
-  private persistBySourceType(
-    sourceType: "knowledge" | "session" | "doc",
-    chunks: DocumentChunk[]
-  ): void {
-    if (typeof indexedDB === "undefined") return;
-    const payload: StoredVectorChunk[] = chunks.map((c) => ({
+  private toStoredChunks(chunks: DocumentChunk[]): StoredVectorChunk[] {
+    return chunks.map((c) => ({
       id: c.id,
       sourceId: c.sourceId,
       sourceTitle: c.sourceTitle,
@@ -718,17 +719,49 @@ class InMemoryVectorIndex {
       embeddingModel: this.engineMode,
       dimension: VECTOR_DIM,
     }));
-    void saveVectorChunks(sourceType, payload).catch((err) =>
-      console.warn(`[VectorRAG] Failed to persist ${sourceType} chunks to IndexedDB:`, err)
+  }
+
+  private persistIncrementalSources(
+    sourceType: "knowledge" | "session" | "doc",
+    changedBySource: Map<string, DocumentChunk[]>,
+    removedSourceIds: string[]
+  ): void {
+    if (typeof indexedDB === "undefined") return;
+    if (changedBySource.size === 0 && removedSourceIds.length === 0) return;
+
+    const ops: Promise<unknown>[] = [];
+    for (const [sourceId, chunks] of changedBySource.entries()) {
+      ops.push(
+        upsertVectorChunksForSource(sourceType, sourceId, this.toStoredChunks(chunks)).catch(
+          (err) =>
+            console.warn(
+              `[VectorRAG] Failed to upsert ${sourceType} chunks (${sourceId}) to IndexedDB:`,
+              err
+            )
+        )
+      );
+    }
+    for (const removedId of removedSourceIds) {
+      ops.push(
+        deleteVectorChunksBySource(removedId, sourceType).catch((err) =>
+          console.warn(
+            `[VectorRAG] Failed to delete ${sourceType} chunks (${removedId}) from IndexedDB:`,
+            err
+          )
+        )
+      );
+    }
+
+    void Promise.all(ops).then(() =>
+      saveVectorMeta({
+        id: "active",
+        engine: this.engineMode,
+        dimension: VECTOR_DIM,
+        webgpuAvailable: detectWebGpuCapability().supported,
+        chunkCount: this.chunks.length,
+        updatedAt: Date.now(),
+      }).catch(() => {})
     );
-    void saveVectorMeta({
-      id: "active",
-      engine: this.engineMode,
-      dimension: VECTOR_DIM,
-      webgpuAvailable: detectWebGpuCapability().supported,
-      chunkCount: this.chunks.length,
-      updatedAt: Date.now(),
-    }).catch(() => {});
   }
 
   public saveToStorage(): void {
@@ -767,6 +800,8 @@ class InMemoryVectorIndex {
 
     const nextChunks: DocumentChunk[] = [];
     const nextSignatures = new Map<string, string>();
+    const changedBySource = new Map<string, DocumentChunk[]>();
+    const removedSet = new Set<string>();
     let updated = 0;
     let reused = 0;
     let removed = 0;
@@ -786,9 +821,10 @@ class InMemoryVectorIndex {
       updated += 1;
       const fullText = `${item.subject}\n${item.description}\n${item.content}`;
       const textPassages = chunkText(fullText, 450, 60);
+      const itemChunks: DocumentChunk[] = [];
 
       textPassages.forEach((passage, idx) => {
-        nextChunks.push({
+        itemChunks.push({
           id: `kh-${item.id}-chunk-${idx}`,
           sourceId: item.id,
           sourceTitle: item.subject,
@@ -800,18 +836,28 @@ class InMemoryVectorIndex {
           tags: item.tags,
         });
       });
+      nextChunks.push(...itemChunks);
+      changedBySource.set(item.id, itemChunks);
       nextSignatures.set(item.id, sig);
     }
 
     for (const prevId of this.knowledgeSignatures.keys()) {
-      if (!nextSignatures.has(prevId)) removed += 1;
+      if (!nextSignatures.has(prevId)) {
+        removed += 1;
+        removedSet.add(prevId);
+      }
+    }
+    for (const existingId of existingBySource.keys()) {
+      if (!nextSignatures.has(existingId)) {
+        removedSet.add(existingId);
+      }
     }
 
     const hadUnindexedChunks =
       previousKnowledgeCount !== nextChunks.length && updated === 0 && removed === 0;
     this.knowledgeSignatures = nextSignatures;
 
-    if (updated === 0 && removed === 0 && !hadUnindexedChunks) {
+    if (updated === 0 && removed === 0 && !hadUnindexedChunks && removedSet.size === 0) {
       this.isHydrated = true;
       return { updated: 0, reused, removed: 0 };
     }
@@ -819,7 +865,7 @@ class InMemoryVectorIndex {
     this.chunks = nonKnowledgeChunks.concat(nextChunks);
     this.lastIndexedTime = Date.now();
     this.isHydrated = true;
-    this.persistBySourceType("knowledge", nextChunks);
+    this.persistIncrementalSources("knowledge", changedBySource, Array.from(removedSet));
     return { updated, reused, removed };
   }
 
@@ -841,6 +887,8 @@ class InMemoryVectorIndex {
 
     const nextChunks: DocumentChunk[] = [];
     const nextSignatures = new Map<string, string>();
+    const changedBySource = new Map<string, DocumentChunk[]>();
+    const removedSet = new Set<string>();
     let updated = 0;
     let reused = 0;
     let removed = 0;
@@ -862,13 +910,14 @@ class InMemoryVectorIndex {
       }
 
       updated += 1;
+      const sessionChunks: DocumentChunk[] = [];
       for (let i = 0; i < s.messages.length - 1; i++) {
         const u = s.messages[i];
         const a = s.messages[i + 1];
 
         if (u.role === "user" && a.role === "model" && a.content) {
           const passage = `User Question: ${u.content.slice(0, 200)}\nAssistant Response: ${a.content.slice(0, 400)}`;
-          nextChunks.push({
+          sessionChunks.push({
             id: `session-${s.id}-turn-${i}`,
             sourceId: s.id,
             sourceTitle: s.title || "Chat Session",
@@ -880,18 +929,28 @@ class InMemoryVectorIndex {
           });
         }
       }
+      nextChunks.push(...sessionChunks);
+      changedBySource.set(s.id, sessionChunks);
       nextSignatures.set(s.id, sig);
     }
 
     for (const prevId of this.sessionSignatures.keys()) {
-      if (!nextSignatures.has(prevId)) removed += 1;
+      if (!nextSignatures.has(prevId)) {
+        removed += 1;
+        removedSet.add(prevId);
+      }
+    }
+    for (const existingId of existingBySource.keys()) {
+      if (!nextSignatures.has(existingId)) {
+        removedSet.add(existingId);
+      }
     }
 
     const hadCountMismatch =
       previousSessionChunkCount !== nextChunks.length && updated === 0 && removed === 0;
     this.sessionSignatures = nextSignatures;
 
-    if (updated === 0 && removed === 0 && !hadCountMismatch) {
+    if (updated === 0 && removed === 0 && !hadCountMismatch && removedSet.size === 0) {
       this.isHydrated = true;
       return { updated: 0, reused, removed: 0 };
     }
@@ -899,7 +958,7 @@ class InMemoryVectorIndex {
     this.chunks = nonSessionChunks.concat(nextChunks);
     this.lastIndexedTime = Date.now();
     this.isHydrated = true;
-    this.persistBySourceType("session", nextChunks);
+    this.persistIncrementalSources("session", changedBySource, Array.from(removedSet));
     return { updated, reused, removed };
   }
 

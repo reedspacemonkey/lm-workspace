@@ -25,6 +25,16 @@ import {
 } from "../lib/workspaceArchive";
 import { collectUniqueUserPrompts } from "../lib/workspaceHelpers";
 import { copyToClipboard as copyTextToClipboard } from "../lib/utils";
+import {
+  resolveExclusiveSidebarsPreferenceChange,
+  resolveOpenRightPanel,
+  resolveEnterBenchmarkMode,
+  resolveSetLeftSidebarOpen,
+  resolveSetRightSidebarOpen,
+  type DrawerLayoutState,
+  type LabSubTab,
+  type RightSidebarTab,
+} from "../lib/rightDrawerState";
 
 export interface TickPosition {
   id: string;
@@ -73,6 +83,13 @@ export interface UseWorkspaceShellOptions {
   setIsSemanticMapOpen: React.Dispatch<React.SetStateAction<boolean>>;
   setIsKnowledgeHubOpen: React.Dispatch<React.SetStateAction<boolean>>;
   setIsBenchmarking: React.Dispatch<React.SetStateAction<boolean>>;
+  isBenchmarking?: boolean;
+  rightSidebarTab?: RightSidebarTab;
+  setRightSidebarTab?: React.Dispatch<React.SetStateAction<RightSidebarTab>>;
+  labSubTab?: LabSubTab;
+  setLabSubTab?: React.Dispatch<React.SetStateAction<LabSubTab>>;
+  onUnlockArtifacts?: () => void;
+  onUnlockLab?: () => void;
   setIsMathModeOpen?: React.Dispatch<React.SetStateAction<boolean>>;
   setMathModeInitialExpr?: React.Dispatch<React.SetStateAction<string | null>>;
 }
@@ -109,6 +126,13 @@ export function useWorkspaceShell(opts: UseWorkspaceShellOptions) {
     setIsSemanticMapOpen,
     setIsKnowledgeHubOpen,
     setIsBenchmarking,
+    isBenchmarking = false,
+    rightSidebarTab = "session",
+    setRightSidebarTab,
+    labSubTab = "sandbox",
+    setLabSubTab,
+    onUnlockArtifacts,
+    onUnlockLab,
     setIsMathModeOpen,
     setMathModeInitialExpr,
   } = opts;
@@ -118,12 +142,37 @@ export function useWorkspaceShell(opts: UseWorkspaceShellOptions) {
   const [leftSidebarWidth, setLeftSidebarWidth] = useState(280);
   const [isDraggingLeftSidebar, setIsDraggingLeftSidebar] = useState(false);
 
-  const [leftSidebarOpen, setLeftSidebarOpen] = useState(true);
-  const [rightSidebarOpen, setRightSidebarOpen] = useState(
+  const [leftSidebarOpen, setLeftSidebarOpenState] = useState(true);
+  const [rightSidebarOpen, setRightSidebarOpenState] = useState(
     () => !appSettings.exclusiveSidebars
   );
   const [hasOpenedRightPanel, setHasOpenedRightPanel] = useState(
     () => !appSettings.exclusiveSidebars
+  );
+
+  const leftSidebarOpenRef = useRef(leftSidebarOpen);
+  leftSidebarOpenRef.current = leftSidebarOpen;
+  const rightSidebarOpenRef = useRef(rightSidebarOpen);
+  rightSidebarOpenRef.current = rightSidebarOpen;
+  const hasOpenedRightPanelRef = useRef(hasOpenedRightPanel);
+  hasOpenedRightPanelRef.current = hasOpenedRightPanel;
+  const rightSidebarTabRef = useRef<RightSidebarTab>(rightSidebarTab);
+  rightSidebarTabRef.current = rightSidebarTab;
+  const labSubTabRef = useRef<LabSubTab>(labSubTab);
+  labSubTabRef.current = labSubTab;
+  const isBenchmarkingRef = useRef<boolean>(isBenchmarking);
+  isBenchmarkingRef.current = isBenchmarking;
+
+  const getDrawerLayoutSnapshot = useCallback(
+    (): DrawerLayoutState => ({
+      leftSidebarOpen: leftSidebarOpenRef.current,
+      rightSidebarOpen: rightSidebarOpenRef.current,
+      hasOpenedRightPanel: hasOpenedRightPanelRef.current,
+      rightSidebarTab: rightSidebarTabRef.current,
+      labSubTab: labSubTabRef.current,
+      isBenchmarking: isBenchmarkingRef.current,
+    }),
+    []
   );
 
   const [activeMessageId, setActiveMessageId] = useState<string | null>(null);
@@ -160,34 +209,161 @@ export function useWorkspaceShell(opts: UseWorkspaceShellOptions) {
     }
   }, [rightSidebarOpen]);
 
+  const prevExclusiveRef = useRef(appSettings.exclusiveSidebars);
   useEffect(() => {
-    if (appSettings.exclusiveSidebars && leftSidebarOpen && rightSidebarOpen) {
-      setRightSidebarOpen(false);
+    const prevExclusive = prevExclusiveRef.current;
+    prevExclusiveRef.current = appSettings.exclusiveSidebars;
+    const next = resolveExclusiveSidebarsPreferenceChange(
+      getDrawerLayoutSnapshot(),
+      prevExclusive,
+      appSettings.exclusiveSidebars
+    );
+    if (next.rightSidebarOpen !== rightSidebarOpenRef.current) {
+      rightSidebarOpenRef.current = next.rightSidebarOpen;
+      setRightSidebarOpenState(next.rightSidebarOpen);
     }
-  }, [appSettings.exclusiveSidebars, leftSidebarOpen, rightSidebarOpen]);
+  }, [appSettings.exclusiveSidebars, getDrawerLayoutSnapshot]);
+
+  const setLeftSidebarOpen = useCallback<
+    React.Dispatch<React.SetStateAction<boolean>>
+  >(
+    (valueOrUpdater) => {
+      const prev = leftSidebarOpenRef.current;
+      const nextOpen =
+        typeof valueOrUpdater === "function"
+          ? valueOrUpdater(prev)
+          : valueOrUpdater;
+      const resolved = resolveSetLeftSidebarOpen(
+        getDrawerLayoutSnapshot(),
+        nextOpen,
+        appSettings.exclusiveSidebars
+      );
+      leftSidebarOpenRef.current = resolved.leftSidebarOpen;
+      setLeftSidebarOpenState(resolved.leftSidebarOpen);
+      if (resolved.rightSidebarOpen !== rightSidebarOpenRef.current) {
+        rightSidebarOpenRef.current = resolved.rightSidebarOpen;
+        setRightSidebarOpenState(resolved.rightSidebarOpen);
+      }
+    },
+    [appSettings.exclusiveSidebars, getDrawerLayoutSnapshot]
+  );
+
+  const setRightSidebarOpen = useCallback<
+    React.Dispatch<React.SetStateAction<boolean>>
+  >(
+    (valueOrUpdater) => {
+      const prev = rightSidebarOpenRef.current;
+      const nextOpen =
+        typeof valueOrUpdater === "function"
+          ? valueOrUpdater(prev)
+          : valueOrUpdater;
+      const resolved = resolveSetRightSidebarOpen(
+        getDrawerLayoutSnapshot(),
+        nextOpen,
+        appSettings.exclusiveSidebars
+      );
+      rightSidebarOpenRef.current = resolved.rightSidebarOpen;
+      setRightSidebarOpenState(resolved.rightSidebarOpen);
+      if (resolved.hasOpenedRightPanel && !hasOpenedRightPanelRef.current) {
+        hasOpenedRightPanelRef.current = true;
+        setHasOpenedRightPanel(true);
+      }
+      if (resolved.leftSidebarOpen !== leftSidebarOpenRef.current) {
+        leftSidebarOpenRef.current = resolved.leftSidebarOpen;
+        setLeftSidebarOpenState(resolved.leftSidebarOpen);
+      }
+    },
+    [appSettings.exclusiveSidebars, getDrawerLayoutSnapshot]
+  );
+
+  const openLeftDrawer = useCallback(() => {
+    setLeftSidebarOpen(true);
+  }, [setLeftSidebarOpen]);
 
   const toggleLeftSidebar = useCallback(() => {
-    setLeftSidebarOpen((prev) => {
-      const willOpen = !prev;
-      if (willOpen && appSettings.exclusiveSidebars) {
-        setRightSidebarOpen(false);
-      }
-      return willOpen;
-    });
-  }, [appSettings.exclusiveSidebars]);
+    setLeftSidebarOpen((prev) => !prev);
+  }, [setLeftSidebarOpen]);
 
   const toggleRightSidebar = useCallback(() => {
-    setRightSidebarOpen((prev) => {
-      const willOpen = !prev;
-      if (willOpen) {
+    setRightSidebarOpen((prev) => !prev);
+  }, [setRightSidebarOpen]);
+
+  const openRightPanel = useCallback(
+    (tab?: RightSidebarTab, nextLabSubTab?: LabSubTab) => {
+      const resolved = resolveOpenRightPanel(
+        getDrawerLayoutSnapshot(),
+        appSettings.exclusiveSidebars,
+        { tab, labSubTab: nextLabSubTab }
+      );
+      rightSidebarOpenRef.current = resolved.rightSidebarOpen;
+      setRightSidebarOpenState(resolved.rightSidebarOpen);
+      if (resolved.hasOpenedRightPanel && !hasOpenedRightPanelRef.current) {
+        hasOpenedRightPanelRef.current = true;
         setHasOpenedRightPanel(true);
-        if (appSettings.exclusiveSidebars) {
-          setLeftSidebarOpen(false);
-        }
       }
-      return willOpen;
-    });
-  }, [appSettings.exclusiveSidebars]);
+      if (resolved.leftSidebarOpen !== leftSidebarOpenRef.current) {
+        leftSidebarOpenRef.current = resolved.leftSidebarOpen;
+        setLeftSidebarOpenState(resolved.leftSidebarOpen);
+      }
+      if (tab === "doc") {
+        onUnlockArtifacts?.();
+      } else if (tab === "lab") {
+        onUnlockLab?.();
+      }
+      if (resolved.rightSidebarTab !== rightSidebarTabRef.current) {
+        rightSidebarTabRef.current = resolved.rightSidebarTab;
+        setRightSidebarTab?.(resolved.rightSidebarTab);
+      }
+      if (resolved.labSubTab !== labSubTabRef.current) {
+        labSubTabRef.current = resolved.labSubTab;
+        setLabSubTab?.(resolved.labSubTab);
+      }
+      if (resolved.isBenchmarking !== isBenchmarkingRef.current) {
+        isBenchmarkingRef.current = resolved.isBenchmarking;
+        setIsBenchmarking(resolved.isBenchmarking);
+      }
+    },
+    [
+      appSettings.exclusiveSidebars,
+      getDrawerLayoutSnapshot,
+      onUnlockArtifacts,
+      onUnlockLab,
+      setIsBenchmarking,
+      setLabSubTab,
+      setRightSidebarTab,
+    ]
+  );
+
+  const enterBenchmarkMode = useCallback(() => {
+    const resolved = resolveEnterBenchmarkMode(
+      getDrawerLayoutSnapshot(),
+      appSettings.exclusiveSidebars
+    );
+    isBenchmarkingRef.current = resolved.isBenchmarking;
+    setIsBenchmarking(resolved.isBenchmarking);
+    rightSidebarTabRef.current = resolved.rightSidebarTab;
+    setRightSidebarTab?.(resolved.rightSidebarTab);
+    rightSidebarOpenRef.current = resolved.rightSidebarOpen;
+    setRightSidebarOpenState(resolved.rightSidebarOpen);
+    if (resolved.hasOpenedRightPanel && !hasOpenedRightPanelRef.current) {
+      hasOpenedRightPanelRef.current = true;
+      setHasOpenedRightPanel(true);
+    }
+    if (resolved.leftSidebarOpen !== leftSidebarOpenRef.current) {
+      leftSidebarOpenRef.current = resolved.leftSidebarOpen;
+      setLeftSidebarOpenState(resolved.leftSidebarOpen);
+    }
+  }, [
+    appSettings.exclusiveSidebars,
+    getDrawerLayoutSnapshot,
+    setIsBenchmarking,
+    setRightSidebarTab,
+  ]);
+
+  const exitBenchmarkMode = useCallback(() => {
+    isBenchmarkingRef.current = false;
+    setIsBenchmarking(false);
+  }, [setIsBenchmarking]);
 
   const activeDragCleanupRef = useRef<(() => void) | null>(null);
 
@@ -352,6 +528,7 @@ export function useWorkspaceShell(opts: UseWorkspaceShellOptions) {
     };
     const handleOpenArtifactEvent = (e: any) => {
       if (e.detail?.code && e.detail?.language) {
+        onUnlockArtifacts?.();
         setCurrentArtifact({
           code: e.detail.code,
           language: e.detail.language,
@@ -401,6 +578,7 @@ export function useWorkspaceShell(opts: UseWorkspaceShellOptions) {
     };
   }, [
     draftContentRef,
+    onUnlockArtifacts,
     setCurrentArtifact,
     setDiffReviewState,
     setInput,
@@ -1102,8 +1280,12 @@ export function useWorkspaceShell(opts: UseWorkspaceShellOptions) {
     rightSidebarWidth,
     isDraggingLeftSidebar,
     isDraggingRightSidebar,
+    openLeftDrawer,
     toggleLeftSidebar,
     toggleRightSidebar,
+    openRightPanel,
+    enterBenchmarkMode,
+    exitBenchmarkMode,
     startResizingLeft,
     startResizing,
     lastSearchToggleRef,

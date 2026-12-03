@@ -59,15 +59,16 @@ export interface UseSlashCommandsOptions {
   createNewSession: () => void;
   openCreateProjectModal: () => void;
   handleExportProject: (projectId: string) => void;
-  setRightSidebarOpen: React.Dispatch<React.SetStateAction<boolean>>;
-  setRightSidebarTab: React.Dispatch<React.SetStateAction<"session" | "doc" | "lab">>;
-  setLabSubTab: React.Dispatch<React.SetStateAction<"sandbox" | "browser">>;
-  setLeftSidebarOpen: (val: boolean) => void;
+  openRightPanel: (tab?: "session" | "doc" | "lab", labSubTab?: "sandbox" | "browser") => void;
+  enterBenchmarkMode: () => void;
+  exitBenchmarkMode: () => void;
+  unlockArtifacts: () => void;
+  unlockLab: () => void;
+  isBenchmarking: boolean;
   setMathComposerOpen: React.Dispatch<React.SetStateAction<boolean>>;
   setIsSemanticMapOpen: React.Dispatch<React.SetStateAction<boolean>>;
   setIsKnowledgeHubOpen: React.Dispatch<React.SetStateAction<boolean>>;
   setOpenCommand: React.Dispatch<React.SetStateAction<boolean>>;
-  setIsBenchmarking: React.Dispatch<React.SetStateAction<boolean>>;
   setIsSettingsOpen: React.Dispatch<React.SetStateAction<boolean>>;
   setIsBranchTreeOpen: React.Dispatch<React.SetStateAction<boolean>>;
   setIsOpenSourceInterfacesOpen: React.Dispatch<React.SetStateAction<boolean>>;
@@ -136,15 +137,16 @@ export function useSlashCommands(opts: UseSlashCommandsOptions) {
     createNewSession,
     openCreateProjectModal,
     handleExportProject,
-    setRightSidebarOpen,
-    setRightSidebarTab,
-    setLabSubTab,
-    setLeftSidebarOpen,
+    openRightPanel,
+    enterBenchmarkMode,
+    exitBenchmarkMode,
+    unlockArtifacts,
+    unlockLab,
+    isBenchmarking,
     setMathComposerOpen,
     setIsSemanticMapOpen,
     setIsKnowledgeHubOpen,
     setOpenCommand,
-    setIsBenchmarking,
     setIsSettingsOpen,
     setIsBranchTreeOpen,
     setIsOpenSourceInterfacesOpen,
@@ -229,9 +231,8 @@ export function useSlashCommands(opts: UseSlashCommandsOptions) {
         }
 
         case "/browse": {
-          setRightSidebarOpen(true);
-          setRightSidebarTab("lab");
-          setLabSubTab("browser");
+          unlockLab();
+          openRightPanel("lab", "browser");
           if (rawArgs) {
             scheduleDeferredAction(() => {
               window.dispatchEvent(
@@ -249,8 +250,35 @@ export function useSlashCommands(opts: UseSlashCommandsOptions) {
           return true;
         }
 
+        case "/artifacts":
+        case "/artifact":
+        case "/canvas":
+        case "/doc":
+        case "/latex": {
+          unlockArtifacts();
+          openRightPanel("doc");
+          setInput("");
+          setAttachedFiles([]);
+          toast.success("Opened Artifacts, Canvas & LaTeX workstation.");
+          return true;
+        }
+
+        case "/lab":
+        case "/sandbox":
+        case "/terminal":
+        case "/wasmsh":
+        case "/files": {
+          unlockLab();
+          openRightPanel("lab", "sandbox");
+          setInput("");
+          setAttachedFiles([]);
+          toast.success("Opened Sandbox Terminal & Workspace Lab.");
+          return true;
+        }
+
         case "/draft":
         case "/summarize":
+          unlockArtifacts();
           handleGenerateDraft(true);
           setInput("");
           setAttachedFiles([]);
@@ -338,14 +366,11 @@ export function useSlashCommands(opts: UseSlashCommandsOptions) {
           return true;
 
         case "/benchmark":
-          setIsBenchmarking((prev) => {
-            const next = !prev;
-            if (next) {
-              setRightSidebarOpen(true);
-              setRightSidebarTab("session");
-            }
-            return next;
-          });
+          if (isBenchmarking) {
+            exitBenchmarkMode();
+          } else {
+            enterBenchmarkMode();
+          }
           setInput("");
           setAttachedFiles([]);
           toast.success("Toggled Benchmarking Lab.");
@@ -407,23 +432,27 @@ export function useSlashCommands(opts: UseSlashCommandsOptions) {
 
         case "/loop":
         case "/selfheal":
-        case "/heal":
+        case "/heal": {
+          const nextLoop = !appSettings.autonomousSelfHealMode;
+          if (nextLoop) {
+            unlockLab();
+          }
           setAppSettings((prev) => {
-            const next = !prev.autonomousSelfHealMode;
-            const updated = { ...prev, autonomousSelfHealMode: next };
+            const updated = { ...prev, autonomousSelfHealMode: nextLoop };
             try {
               localStorage.setItem("uaw-settings", JSON.stringify(updated));
             } catch {}
-            toast.success(
-              next
-                ? "Autonomous Self-Healing Loop: ACTIVATED (Auto-recovering failed tools up to 3 iterations)"
-                : "Autonomous Self-Healing Loop: DEACTIVATED"
-            );
             return updated;
           });
+          toast.success(
+            nextLoop
+              ? "Autonomous Self-Healing Loop: ACTIVATED (Auto-recovering failed tools up to 3 iterations)"
+              : "Autonomous Self-Healing Loop: DEACTIVATED"
+          );
           setInput("");
           setAttachedFiles([]);
           return true;
+        }
 
         case "/diff":
         case "/patch":
@@ -461,8 +490,8 @@ export function useSlashCommands(opts: UseSlashCommandsOptions) {
 
         case "/git":
         case "/vcs":
-          setRightSidebarOpen(true);
-          setRightSidebarTab("doc");
+          unlockArtifacts();
+          openRightPanel("doc");
           scheduleDeferredAction(() => {
             window.dispatchEvent(new CustomEvent("workspace-open-git"));
           }, 150);
@@ -571,9 +600,12 @@ export function useSlashCommands(opts: UseSlashCommandsOptions) {
       setSessions,
       setCurrentSessionId,
       activeSessionIdRef,
-      setRightSidebarOpen,
-      setRightSidebarTab,
-      setLabSubTab,
+      openRightPanel,
+      enterBenchmarkMode,
+      exitBenchmarkMode,
+      unlockArtifacts,
+      unlockLab,
+      isBenchmarking,
       handleGenerateDraft,
       sessions,
       currentSessionId,
@@ -582,7 +614,7 @@ export function useSlashCommands(opts: UseSlashCommandsOptions) {
       setIsSemanticMapOpen,
       setIsKnowledgeHubOpen,
       setOpenCommand,
-      setIsBenchmarking,
+      appSettings.autonomousSelfHealMode,
       appSettings.chatTitlingMode,
       setAppSettings,
       setIsSettingsOpen,
@@ -640,10 +672,8 @@ export function useSlashCommands(opts: UseSlashCommandsOptions) {
 
       if (cmd === "/browse") {
         setInput("/browse ");
-        setRightSidebarOpen(true);
-        setRightSidebarTab("lab");
-        setLabSubTab("browser");
-        setLeftSidebarOpen(false);
+        unlockLab();
+        openRightPanel("lab", "browser");
         setSlashMenuIndex(0);
         scheduleDeferredAction(() => {
           textareaRef.current?.focus();
@@ -661,10 +691,8 @@ export function useSlashCommands(opts: UseSlashCommandsOptions) {
       setSlashMenuIndex,
       textareaRef,
       setMathComposerOpen,
-      setRightSidebarOpen,
-      setRightSidebarTab,
-      setLabSubTab,
-      setLeftSidebarOpen,
+      openRightPanel,
+      unlockLab,
       handleSlashCommand,
       scheduleDeferredAction,
     ]

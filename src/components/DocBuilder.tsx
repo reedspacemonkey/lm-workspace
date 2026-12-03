@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuSeparator,
@@ -54,6 +55,7 @@ import {
   parseDocElements,
   parseDocSlides,
   buildLatexPackageFiles,
+  wrapLatexDocumentSource,
   buildDocSandboxSrcdoc,
   renderDocPrintHtml,
   computeArtifactDiffPair,
@@ -305,19 +307,24 @@ const DocBuilderInteractiveBlock = memo(function DocBuilderInteractiveBlock({
     innerContent = (
       <h3
         className={cn(
-          "font-bold text-foreground mt-4",
+          "font-bold mt-4",
+          docStyle === "cyber"
+            ? "text-emerald-300"
+            : docStyle === "slate"
+              ? "text-indigo-200"
+              : "text-foreground",
           docType === "latex" && [
-            "border-b pb-1 mt-5 font-bold text-foreground",
+            "border-b pb-1 mt-5 font-bold",
             docStyle === "swiss" && "text-sm tracking-tight border-border/60",
             docStyle === "academic" && "text-center text-sm font-serif italic uppercase tracking-wide mt-6",
             docStyle === "cyber" && "text-xs font-mono text-emerald-400 border-emerald-500/20",
-            docStyle === "slate" && "text-[13px] font-sans",
+            docStyle === "slate" && "text-sm font-sans tracking-tight border-indigo-400/30 text-slate-50",
           ],
           docType !== "latex" && [
             docStyle === "swiss" && "text-sm font-sans tracking-tight border-b border-border/60 pb-1 mt-4",
             docStyle === "academic" && "text-base italic font-serif mt-5",
             docStyle === "cyber" && "text-xs text-emerald-400 font-mono border-b border-emerald-500/20 pb-0.5",
-            docStyle === "slate" && "text-sm font-semibold",
+            docStyle === "slate" && "text-sm font-sans font-semibold tracking-tight border-b border-indigo-400/30 pb-1 text-slate-50",
           ]
         )}
       >
@@ -329,7 +336,8 @@ const DocBuilderInteractiveBlock = memo(function DocBuilderInteractiveBlock({
       <div
         className={cn(
           "my-4 p-3 rounded-xl text-center bg-amber-500/5 border border-amber-500/15 font-serif italic text-[11px] overflow-x-auto select-all",
-          docStyle === "cyber" && "bg-neutral-900 border border-emerald-500/25 text-emerald-400 font-mono text-[11px]"
+          docStyle === "cyber" && "bg-neutral-900 border border-emerald-500/25 text-emerald-400 font-mono text-[11px]",
+          docStyle === "slate" && "bg-indigo-500/10 border border-indigo-400/25 text-slate-100"
         )}
       >
         <DocBuilderEquation raw={el.raw} />
@@ -339,11 +347,13 @@ const DocBuilderInteractiveBlock = memo(function DocBuilderInteractiveBlock({
     innerContent = (
       <li
         className={cn(
-          "list-disc ml-5 my-1 text-xs leading-relaxed text-foreground/85",
-          docType === "latex" && [
-            docStyle === "academic" && "font-serif",
-            docStyle === "cyber" && "font-mono text-emerald-300",
-          ]
+          "list-disc ml-5 my-1 text-xs leading-relaxed",
+          docStyle === "slate"
+            ? "text-slate-200 marker:text-indigo-400"
+            : docStyle === "cyber"
+              ? "font-mono text-emerald-300"
+              : "text-foreground/85",
+          docType === "latex" && docStyle === "academic" && "font-serif"
         )}
       >
         {renderTextWithMath(el.displayText.replace(/^[-*]\s*/, ""))}
@@ -370,11 +380,13 @@ const DocBuilderInteractiveBlock = memo(function DocBuilderInteractiveBlock({
     innerContent = (
       <p
         className={cn(
-          "leading-relaxed text-xs my-1.5 text-foreground/85",
-          docType === "latex" && [
-            docStyle === "academic" && "indent-4 font-serif",
-            docStyle === "cyber" && "text-emerald-300 font-mono text-[11px]",
-          ]
+          "leading-relaxed text-xs my-1.5",
+          docStyle === "slate"
+            ? "text-slate-200"
+            : docStyle === "cyber"
+              ? "text-emerald-300 font-mono text-[11px]"
+              : "text-foreground/85",
+          docType === "latex" && docStyle === "academic" && "indent-4 font-serif"
         )}
       >
         {renderTextWithMath(el.displayText)}
@@ -525,8 +537,14 @@ export const DocBuilder = ({
     return chatArtifacts[chatArtifacts.length - 1];
   }, [chatArtifacts, selectedArtifactId, isManualBlank]);
 
-  // Reset manual selection when switching chat sessions
+  // Reset manual selection only when navigating away from a prior session (preserve null -> new session auto-save)
+  const prevSessionIdForResetRef = useRef<string | null>(currentSessionId);
   useEffect(() => {
+    const prevId = prevSessionIdForResetRef.current;
+    prevSessionIdForResetRef.current = currentSessionId;
+    if (prevId === null && currentSessionId !== null) {
+      return;
+    }
     setIsManualBlank(false);
     setSelectedArtifactId(null);
     prevArtifactCountRef.current = 0;
@@ -601,6 +619,13 @@ export const DocBuilder = ({
     if (isManualBlank) return;
     if (activeArtifact) {
       setDocContent(activeArtifact.content);
+      if (
+        !isApplyingRemoteYjsRef.current &&
+        yjsBindingRef.current &&
+        yjsBindingRef.current.getText() !== activeArtifact.content
+      ) {
+        yjsBindingRef.current.setLocalText(activeArtifact.content);
+      }
       setDocType(activeArtifact.docType);
       setCurrentSlideIndex(0);
       return;
@@ -639,6 +664,9 @@ export const DocBuilder = ({
     setIsManualBlank(false);
     setSelectedArtifactId(artifact.id);
     setDocContent(artifact.content);
+    if (yjsBindingRef.current && yjsBindingRef.current.getText() !== artifact.content) {
+      yjsBindingRef.current.setLocalText(artifact.content);
+    }
     setDocType(artifact.docType);
     setCurrentSlideIndex(0);
     setSurfaceView("preview");
@@ -658,7 +686,11 @@ export const DocBuilder = ({
       : type === "slides"
       ? "# Slide 1\n"
       : "";
-    handleContentChange(starter);
+    setDocContent(starter);
+    yjsBindingRef.current?.setLocalText(starter);
+    if (onUpdateDraft && (starter.length > 0 || activeDraft.length > 0)) {
+      onUpdateDraft(starter);
+    }
     setSurfaceView(withSampleTemplate ? "preview" : "source");
   };
 
@@ -692,6 +724,9 @@ export const DocBuilder = ({
 
   const handleRollbackCheckpoint = (cp: DocCheckpoint) => {
     setDocContent(cp.content);
+    if (yjsBindingRef.current && yjsBindingRef.current.getText() !== cp.content) {
+      yjsBindingRef.current.setLocalText(cp.content);
+    }
     setDocType(cp.docType);
     if (onUpdateDraft) {
       onUpdateDraft(cp.content);
@@ -826,7 +861,7 @@ export const DocBuilder = ({
     try {
       const { default: JSZip } = await import("jszip");
       const zip = new JSZip();
-      const files = buildLatexPackageFiles(docContent);
+      const files = buildLatexPackageFiles(docContent, enabledPackages);
       for (const [name, content] of Object.entries(files)) {
         zip.file(name, content);
       }
@@ -841,7 +876,11 @@ export const DocBuilder = ({
 
   const handleExportHTML = () => {
     if (!docContent.trim()) return;
-    const blob = new Blob([docContent], { type: "text/plain;charset=utf-8" });
+    const exportedText =
+      docType === "latex"
+        ? wrapLatexDocumentSource(docContent, enabledPackages)
+        : docContent;
+    const blob = new Blob([exportedText], { type: "text/plain;charset=utf-8" });
     const ext = docType === "latex" ? "tex" : docType === "html_jsx" ? "html" : "md";
     triggerBlobDownload(
       blob,
@@ -896,9 +935,11 @@ export const DocBuilder = ({
                     }
                   />
                   <DropdownMenuContent align="start" className="w-64 max-h-80 overflow-y-auto scrollbar-custom">
-                    <DropdownMenuLabel className="text-[11px] text-muted-foreground font-medium">
-                      Created in This Chat ({chatArtifacts.length})
-                    </DropdownMenuLabel>
+                    <DropdownMenuGroup>
+                      <DropdownMenuLabel className="text-[11px] text-muted-foreground font-medium">
+                        Created in This Chat ({chatArtifacts.length})
+                      </DropdownMenuLabel>
+                    </DropdownMenuGroup>
                     <DropdownMenuSeparator />
                     {chatArtifacts.map((art) => {
                       const Meta = ARTIFACT_TYPE_META[art.docType];
@@ -1294,11 +1335,20 @@ export const DocBuilder = ({
                     docStyle === "swiss" && "font-sans leading-relaxed bg-card text-card-foreground border-border/60",
                     docStyle === "academic" && "font-serif leading-loose bg-stone-50 dark:bg-stone-950 text-stone-900 dark:text-stone-100 border-stone-200 dark:border-stone-800",
                     docStyle === "cyber" && "font-mono leading-relaxed bg-zinc-950 text-emerald-400 border-emerald-500/25",
-                    docStyle === "slate" && "font-sans leading-relaxed bg-card text-card-foreground border-border/60"
+                    docStyle === "slate" && "font-sans leading-relaxed bg-slate-900 text-slate-100 border-indigo-500/30 shadow-md"
                   )}
                 >
                   {docType === "latex" && latexPreviewMode === "source" ? (
-                    <pre className="font-mono text-[11px] text-foreground/90 whitespace-pre-wrap overflow-x-auto leading-relaxed">
+                    <pre
+                      className={cn(
+                        "font-mono text-[11px] whitespace-pre-wrap overflow-x-auto leading-relaxed",
+                        docStyle === "slate"
+                          ? "text-slate-100"
+                          : docStyle === "cyber"
+                            ? "text-emerald-300"
+                            : "text-foreground/90"
+                      )}
+                    >
                       {docContent}
                     </pre>
                   ) : parsedElements.length === 0 && docContent.trim().length === 0 ? (

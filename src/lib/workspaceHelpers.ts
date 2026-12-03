@@ -4,6 +4,8 @@
  */
 
 import type { GenerationParams, Message } from "../services/geminiService";
+import { sanitizeVirtualFsSnapshot, type VirtualFsNode } from "./wasmShell";
+import { parseValidGitRepoState, type GitRepoState } from "./gitEngine";
 import welcomeGreetingsData from "@/constants/welcomeGreetings.json";
 
 export type PromptDomain = "code" | "math" | "writing" | "analysis" | "general";
@@ -856,6 +858,8 @@ export interface ParsedWorkspaceBackup {
   folders?: any[];
   knowledge?: any[];
   profiles?: any[];
+  workspaceFiles?: Record<string, VirtualFsNode>;
+  gitRepos?: GitRepoState[];
 }
 
 function filterPlainRecords(items: unknown[]): any[] {
@@ -876,12 +880,29 @@ export function parseWorkspaceBackupJson(rawJson: string): ParsedWorkspaceBackup
     if (Array.isArray(parsed.folders)) result.folders = filterPlainRecords(parsed.folders);
     if (Array.isArray(parsed.knowledge)) result.knowledge = filterPlainRecords(parsed.knowledge);
     if (Array.isArray(parsed.profiles)) result.profiles = filterPlainRecords(parsed.profiles);
+    if (
+      parsed.workspaceFiles &&
+      typeof parsed.workspaceFiles === "object" &&
+      !Array.isArray(parsed.workspaceFiles)
+    ) {
+      const sanitizedVfs = sanitizeVirtualFsSnapshot(parsed.workspaceFiles);
+      if (Object.keys(sanitizedVfs).length > 0) {
+        result.workspaceFiles = sanitizedVfs;
+      }
+    }
+    if (Array.isArray(parsed.gitRepos)) {
+      result.gitRepos = parsed.gitRepos
+        .map((repo: unknown) => parseValidGitRepoState(repo))
+        .filter((repo: GitRepoState | null): repo is GitRepoState => repo !== null);
+    }
 
     if (
       !result.sessions &&
       !result.folders &&
       !result.knowledge &&
-      !result.profiles
+      !result.profiles &&
+      !result.workspaceFiles &&
+      !result.gitRepos
     ) {
       return null;
     }

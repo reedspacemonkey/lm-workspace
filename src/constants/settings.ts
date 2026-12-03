@@ -11,7 +11,11 @@ import type {
   DateSeparatorOption,
 } from "../lib/chatTitle";
 import type { CustomApiAddon, GenerationParams, McpServer } from "../services/geminiService";
-import { DEFAULT_GENERATION_PARAMS, normalizeThinkingForModel } from "./models";
+import {
+  DEFAULT_GENERATION_PARAMS,
+  isConfiguredModelId,
+  normalizeThinkingForModel,
+} from "./models";
 
 export interface AppSettings {
   autonomousSelfHealMode: boolean;
@@ -280,8 +284,13 @@ const LEGACY_MODEL_ALIASES: Record<string, string> = {
 };
 
 export function normalizeLegacyModelId(modelId?: string): string {
-  if (!modelId) return "gemini-flash-latest";
-  return LEGACY_MODEL_ALIASES[modelId] || modelId;
+  const trimmed = typeof modelId === "string" ? modelId.trim() : "";
+  if (!trimmed) return DEFAULT_GENERATION_PARAMS.model;
+  const resolved = LEGACY_MODEL_ALIASES[trimmed] || trimmed;
+  if (!isConfiguredModelId(resolved)) {
+    return DEFAULT_GENERATION_PARAMS.model;
+  }
+  return resolved;
 }
 
 export function normalizeGenerationParams(
@@ -289,9 +298,8 @@ export function normalizeGenerationParams(
 ): GenerationParams {
   const src =
     raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
-  const model = normalizeLegacyModelId(
-    typeof src.model === "string" ? src.model : undefined
-  );
+  const requestedModel = typeof src.model === "string" ? src.model.trim() : undefined;
+  const model = normalizeLegacyModelId(requestedModel);
   const numOr = (val: unknown, fallback: number): number =>
     typeof val === "number" && Number.isFinite(val) ? val : fallback;
   const optNum = (val: unknown): number | undefined =>

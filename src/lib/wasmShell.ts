@@ -1,7 +1,7 @@
 /**
  * In-Browser POSIX / Bash-Compatible Shell + Pyodide Python Sandbox Bridge
  * Inspired by mayflower/wasmsh & williamsharkey/shiro:
- * - Persistent Virtual Filesystem (MEMFS + localStorage backing)
+ * - Persistent Virtual Filesystem (MEMFS + IndexedDB backing with one-time localStorage migration)
  * - Bash builtins (ls, cd, pwd, cat, head, tail, wc, grep, find, mkdir, touch, rm, cp, mv, echo, env, export, which, uname, whoami, date, history, clear, help)
  * - Pipes (`|`), command chaining (`&&`, `;`), stdout redirection (`>`, `>>`)
  * - Integrated Python 3.11 WASM execution (`python`, `python3`, `py`, `-c`, file runner, interactive REPL) via pythonRunner.ts
@@ -9,6 +9,11 @@
  */
 
 import { hasUnsafeRegexQuantifiers } from "./serverSecurity";
+import {
+  getWorkspaceVfsNodes,
+  saveWorkspaceVfsNodes,
+  type WorkspaceVfsNodeRecord,
+} from "./db";
 
 export interface VirtualFsNode {
   type: "file" | "dir";
@@ -33,7 +38,47 @@ export interface PythonExecutorFn {
   }>;
 }
 
-const STORAGE_KEY = "uaw_wasm_shell_vfs_v1";
+const LEGACY_VFS_STORAGE_KEY = "uaw_wasm_shell_vfs_v1";
+
+export function sanitizeVirtualFsSnapshot(raw: unknown): Record<string, VirtualFsNode> {
+  const clean: Record<string, VirtualFsNode> = Object.create(null);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {};
+  }
+  let count = 0;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (count >= 4096) break;
+    if (
+      !k ||
+      !k.startsWith("/") ||
+      k === "__proto__" ||
+      k === "constructor" ||
+      k === "prototype"
+    ) {
+      continue;
+    }
+    if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+    const node = v as Record<string, unknown>;
+    if (node.type !== "file" && node.type !== "dir") continue;
+    const updatedAt =
+      typeof node.updatedAt === "number" && Number.isFinite(node.updatedAt)
+        ? node.updatedAt
+        : Date.now();
+    clean[k] =
+      node.type === "file"
+        ? {
+            type: "file",
+            content: typeof node.content === "string" ? node.content : "",
+            updatedAt,
+          }
+        : {
+            type: "dir",
+            updatedAt,
+          };
+    count++;
+  }
+  return { ...clean };
+}
 
 const DEFAULT_VFS_FILES: Record<string, VirtualFsNode> = {
   "/workspace": { type: "dir", updatedAt: 1 },
@@ -203,6 +248,12 @@ export function tokenizeShellLine(line: string): string[] {
 
 export class VirtualShellEngine {
   private fs: Map<string, VirtualFsNode>;
+  private persistEnabled: boolean;
+  private hydrationPromise: Promise<void> | null = null;
+  private isHydrated: boolean;
+  private localMutations: Map<string, VirtualFsNode | null> = new Map();
+  private persistTimer: ReturnType<typeof setTimeout> | null = null;
+  private legacyMigratedPendingSave = false;
   public cwd: string = "/workspace";
   public env: Record<string, string> = {
     HOME: "/workspace",
@@ -216,9 +267,17 @@ export class VirtualShellEngine {
 
   constructor(persist = true) {
     this.fs = new Map<string, VirtualFsNode>();
+    this.persistEnabled = persist;
+    this.isHydrated = !persist;
     this.loadDefaults();
     if (persist) {
-      this.restoreFromStorage();
+      if (typeof indexedDB === "undefined") {
+        this.restoreFromLocalStorage();
+        this.isHydrated = true;
+      } else {
+        this.legacyMigratedPendingSave = this.restoreFromLocalStorage();
+        this.hydrationPromise = this.hydrateFromIndexedDB();
+      }
     }
   }
 
@@ -229,63 +288,197 @@ export class VirtualShellEngine {
     }
   }
 
-  private restoreFromStorage() {
+  private restoreFromLocalStorage(): boolean {
     try {
-      if (typeof localStorage === "undefined") return;
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (!raw) return;
+      if (typeof localStorage === "undefined") return false;
+      const raw = localStorage.getItem(LEGACY_VFS_STORAGE_KEY);
+      if (!raw) return false;
       const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
-      let restoredCount = 0;
-      for (const [k, v] of Object.entries(parsed)) {
-        if (restoredCount >= 4096) break;
-        if (
-          !k ||
-          !k.startsWith("/") ||
-          k === "__proto__" ||
-          k === "constructor" ||
-          k === "prototype"
-        ) {
-          continue;
-        }
-        if (!v || typeof v !== "object" || Array.isArray(v)) continue;
-        const node = v as Record<string, unknown>;
-        if (node.type !== "file" && node.type !== "dir") continue;
-        const updatedAt =
-          typeof node.updatedAt === "number" && Number.isFinite(node.updatedAt)
-            ? node.updatedAt
-            : Date.now();
-        this.fs.set(
-          k,
-          node.type === "file"
-            ? {
-                type: "file",
-                content: typeof node.content === "string" ? node.content : "",
-                updatedAt,
-              }
-            : {
-                type: "dir",
-                updatedAt,
-              }
-        );
-        restoredCount++;
+      const sanitized = sanitizeVirtualFsSnapshot(parsed);
+      const entries = Object.entries(sanitized);
+      if (entries.length === 0) return false;
+      for (const [k, v] of entries) {
+        this.fs.set(k, v);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private clearLegacyLocalStorage(): void {
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.removeItem(LEGACY_VFS_STORAGE_KEY);
       }
     } catch {
-      // ignore corrupted storage
+      // ignore storage cleanup errors
+    }
+  }
+
+  private async hydrateFromIndexedDB(): Promise<void> {
+    try {
+      const dbNodes = await getWorkspaceVfsNodes();
+      if (dbNodes.length > 0) {
+        const sanitizedFromDb: Record<string, VirtualFsNode> = {};
+        for (const rec of dbNodes) {
+          sanitizedFromDb[rec.path] = {
+            type: rec.type,
+            content: rec.type === "file" ? rec.content || "" : undefined,
+            updatedAt: rec.updatedAt,
+          };
+        }
+        const cleanDb = sanitizeVirtualFsSnapshot(sanitizedFromDb);
+        if (Object.keys(cleanDb).length > 0) {
+          this.fs.clear();
+          this.loadDefaults();
+          for (const [k, v] of Object.entries(cleanDb)) {
+            this.fs.set(k, v);
+          }
+          for (const [mutPath, mutNode] of this.localMutations.entries()) {
+            if (mutNode === null) {
+              this.fs.delete(mutPath);
+            } else {
+              this.fs.set(mutPath, mutNode);
+            }
+          }
+        }
+        this.clearLegacyLocalStorage();
+        if (this.localMutations.size > 0) {
+          this.localMutations.clear();
+          await this.writeSnapshotToIndexedDB();
+        }
+      } else if (this.legacyMigratedPendingSave || this.localMutations.size > 0) {
+        this.localMutations.clear();
+        await this.writeSnapshotToIndexedDB();
+        this.clearLegacyLocalStorage();
+      } else {
+        this.clearLegacyLocalStorage();
+      }
+      this.legacyMigratedPendingSave = false;
+      this.isHydrated = true;
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("workspace-files-updated", {
+            detail: { action: "hydrate" },
+          })
+        );
+      }
+    } catch (err) {
+      console.warn("[wasmsh] Failed to hydrate VFS from IndexedDB:", err);
+      this.isHydrated = true;
+    }
+  }
+
+  public async ensureHydrated(): Promise<void> {
+    if (this.hydrationPromise) {
+      await this.hydrationPromise;
+    }
+  }
+
+  private async writeSnapshotToIndexedDB(): Promise<void> {
+    if (!this.persistEnabled || typeof indexedDB === "undefined") return;
+    const records: WorkspaceVfsNodeRecord[] = [];
+    for (const [path, node] of this.fs.entries()) {
+      records.push({
+        path,
+        type: node.type,
+        ...(node.type === "file" ? { content: node.content || "" } : {}),
+        updatedAt: node.updatedAt,
+      });
+    }
+    try {
+      await saveWorkspaceVfsNodes(records);
+    } catch (err) {
+      console.warn("[wasmsh] Failed to persist VFS to IndexedDB:", err);
     }
   }
 
   private persistToStorage() {
-    try {
-      if (typeof localStorage === "undefined") return;
-      const obj: Record<string, VirtualFsNode> = {};
-      for (const [k, v] of this.fs.entries()) {
-        obj[k] = v;
+    if (!this.persistEnabled) return;
+    if (typeof indexedDB === "undefined") {
+      try {
+        if (typeof localStorage === "undefined") return;
+        const obj: Record<string, VirtualFsNode> = {};
+        for (const [k, v] of this.fs.entries()) {
+          obj[k] = v;
+        }
+        localStorage.setItem(LEGACY_VFS_STORAGE_KEY, JSON.stringify(obj));
+      } catch {
+        // ignore storage quota error
       }
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(obj));
-    } catch {
-      // ignore storage quota error
+      return;
     }
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+    }
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      void (async () => {
+        await this.ensureHydrated();
+        await this.writeSnapshotToIndexedDB();
+      })();
+    }, 50);
+  }
+
+  public async flushPersistence(): Promise<void> {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    await this.ensureHydrated();
+    await this.writeSnapshotToIndexedDB();
+  }
+
+  public exportSnapshot(): Record<string, VirtualFsNode> {
+    const snapshot: Record<string, VirtualFsNode> = {};
+    for (const [k, v] of this.fs.entries()) {
+      snapshot[k] = { ...v };
+    }
+    return snapshot;
+  }
+
+  public async importSnapshot(rawSnapshot: unknown): Promise<void> {
+    await this.ensureHydrated();
+    const sanitized = sanitizeVirtualFsSnapshot(rawSnapshot);
+    if (Object.keys(sanitized).length === 0) return;
+    this.fs.clear();
+    this.loadDefaults();
+    for (const [k, v] of Object.entries(sanitized)) {
+      this.fs.set(k, v);
+    }
+    this.localMutations.clear();
+    if (this.persistEnabled) {
+      if (typeof indexedDB !== "undefined") {
+        await this.writeSnapshotToIndexedDB();
+      } else {
+        this.persistToStorage();
+      }
+    }
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("workspace-files-updated", {
+          detail: { action: "import" },
+        })
+      );
+    }
+  }
+
+  public hasCustomFiles(): boolean {
+    for (const [path, node] of this.fs.entries()) {
+      if (path === "/") continue;
+      const defaultNode = DEFAULT_VFS_FILES[path];
+      if (!defaultNode) {
+        return true;
+      }
+      if (
+        node.type !== defaultNode.type ||
+        (node.type === "file" && (node.content || "") !== (defaultNode.content || ""))
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   public listDirEntries(
@@ -329,13 +522,21 @@ export class VirtualShellEngine {
     for (let i = 0; i < parts.length - 1; i++) {
       curr += "/" + parts[i];
       if (!this.fs.has(curr)) {
-        this.fs.set(curr, { type: "dir", updatedAt: Date.now() });
+        const dirNode: VirtualFsNode = { type: "dir", updatedAt: Date.now() };
+        this.fs.set(curr, dirNode);
+        if (!this.isHydrated) this.localMutations.set(curr, dirNode);
       }
     }
-    this.fs.set(abs, { type: "file", content, updatedAt: Date.now() });
+    const fileNode: VirtualFsNode = { type: "file", content, updatedAt: Date.now() };
+    this.fs.set(abs, fileNode);
+    if (!this.isHydrated) this.localMutations.set(abs, fileNode);
     this.persistToStorage();
     if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("workspace-files-updated"));
+      window.dispatchEvent(
+        new CustomEvent("workspace-files-updated", {
+          detail: { action: "write", path: abs },
+        })
+      );
     }
   }
 
@@ -352,12 +553,20 @@ export class VirtualShellEngine {
       if (children.length > 0 && !recursive) {
         return false;
       }
-      for (const c of children) this.fs.delete(c);
+      for (const c of children) {
+        this.fs.delete(c);
+        if (!this.isHydrated) this.localMutations.set(c, null);
+      }
     }
     this.fs.delete(abs);
+    if (!this.isHydrated) this.localMutations.set(abs, null);
     this.persistToStorage();
     if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("workspace-files-updated"));
+      window.dispatchEvent(
+        new CustomEvent("workspace-files-updated", {
+          detail: { action: "delete", path: abs },
+        })
+      );
     }
     return true;
   }
@@ -417,6 +626,7 @@ export class VirtualShellEngine {
     rawCommand: string,
     pythonRunner?: PythonExecutorFn
   ): Promise<ShellExecutionOutput> {
+    await this.ensureHydrated();
     const trimmed = rawCommand.trim();
     if (!trimmed) {
       return { stdout: "", stderr: "", exitCode: 0, cwd: this.cwd };
@@ -709,13 +919,19 @@ export class VirtualShellEngine {
           for (const seg of segments) {
             curr += "/" + seg;
             if (!this.fs.has(curr)) {
-              this.fs.set(curr, { type: "dir", updatedAt: Date.now() });
+              const dirNode: VirtualFsNode = { type: "dir", updatedAt: Date.now() };
+              this.fs.set(curr, dirNode);
+              if (!this.isHydrated) this.localMutations.set(curr, dirNode);
             }
           }
         }
         this.persistToStorage();
         if (typeof window !== "undefined") {
-          window.dispatchEvent(new CustomEvent("workspace-files-updated"));
+          window.dispatchEvent(
+            new CustomEvent("workspace-files-updated", {
+              detail: { action: "mkdir" },
+            })
+          );
         }
         return ok("");
       }

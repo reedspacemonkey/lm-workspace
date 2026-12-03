@@ -5,6 +5,9 @@
  */
 
 import type { ChatSession, Folder, KnowledgeItem, Project } from "./db";
+import type { VirtualFsNode } from "./wasmShell";
+import type { GitRepoState } from "./gitEngine";
+import { normalizeSafeVirtualPath } from "./serverSecurity";
 
 export interface PortableProjectPackage {
   schema: "uaw-project-v1";
@@ -48,16 +51,28 @@ export function getNestedFolderIds(folders: Pick<Folder, "id" | "parentId">[], r
 export function buildFolderBackupPayload(
   folders: Folder[],
   sessions: ChatSession[],
-  folderId?: string
+  folderId?: string,
+  extras?: {
+    workspaceFiles?: Record<string, VirtualFsNode>;
+    gitRepos?: GitRepoState[];
+  }
 ): {
   type: "lm-workspace-folder-backup" | "lm-workspace-full-backup";
   folder?: string;
   sessions: ChatSession[];
+  workspaceFiles?: Record<string, VirtualFsNode>;
+  gitRepos?: GitRepoState[];
 } {
   if (!folderId) {
     return {
       type: "lm-workspace-full-backup",
       sessions,
+      ...(extras?.workspaceFiles && Object.keys(extras.workspaceFiles).length > 0
+        ? { workspaceFiles: extras.workspaceFiles }
+        : {}),
+      ...(extras?.gitRepos && extras.gitRepos.length > 0
+        ? { gitRepos: extras.gitRepos }
+        : {}),
     };
   }
   const folderIds = getNestedFolderIds(folders, folderId);
@@ -73,6 +88,8 @@ export async function buildSessionsZipBlob(options: {
   sessions: ChatSession[];
   includeMetadata?: boolean;
   jsonBackup?: Record<string, unknown>;
+  workspaceFiles?: Record<string, VirtualFsNode>;
+  gitRepos?: GitRepoState[];
 }): Promise<Blob> {
   const { default: JSZip } = await import("jszip");
   const zip = new JSZip();
@@ -90,6 +107,20 @@ export async function buildSessionsZipBlob(options: {
         buildSessionMarkdownExport(session, includeMetadata)
       );
     }
+  }
+  if (options.workspaceFiles) {
+    const vfsFolder = zip.folder("workspace_files");
+    if (vfsFolder) {
+      for (const [rawPath, node] of Object.entries(options.workspaceFiles)) {
+        if (!node || node.type !== "file") continue;
+        const safePath = normalizeSafeVirtualPath(rawPath)?.replace(/^\/+/, "");
+        if (!safePath || safePath === ".") continue;
+        vfsFolder.file(safePath, node.content || "");
+      }
+    }
+  }
+  if (options.gitRepos && options.gitRepos.length > 0) {
+    zip.file("git_repos.json", JSON.stringify(options.gitRepos, null, 2));
   }
   return zip.generateAsync({ type: "blob" });
 }

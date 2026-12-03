@@ -2,6 +2,8 @@ import React, { lazy, memo, Suspense } from "react";
 import { Download, FolderPlus, RotateCcw, Upload } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import * as db from "@/lib/db";
+import { exportAllGitRepos, importGitRepos } from "@/lib/gitEngine";
+import { getWasmShell } from "@/lib/webcontainer";
 import { parseWorkspaceBackupJson } from "@/lib/workspaceHelpers";
 import { triggerBlobDownload } from "@/lib/workspaceArchive";
 import { toast } from "sonner";
@@ -67,6 +69,12 @@ export const SettingsDataSection: React.FC<SettingsDataSectionProps> = memo(
           for (const p of parsed.profiles) await db.saveProfile(p);
           setProfiles(parsed.profiles);
         }
+        if (parsed.workspaceFiles) {
+          await getWasmShell().importSnapshot(parsed.workspaceFiles);
+        }
+        if (parsed.gitRepos) {
+          await importGitRepos(parsed.gitRepos);
+        }
         toast.success("Workspace data restored successfully!");
         onCloseDialog();
       };
@@ -121,8 +129,19 @@ export const SettingsDataSection: React.FC<SettingsDataSectionProps> = memo(
               type="button"
               variant="outline"
               className="w-full justify-start px-3 py-5 h-auto bg-background/50 hover:bg-background cursor-pointer"
-              onClick={() => {
-                const payload = { sessions, folders, knowledge, profiles };
+              onClick={async () => {
+                const shell = getWasmShell();
+                await shell.ensureHydrated();
+                const workspaceFiles = shell.exportSnapshot();
+                const gitRepos = await exportAllGitRepos();
+                const payload = {
+                  sessions,
+                  folders,
+                  knowledge,
+                  profiles,
+                  workspaceFiles,
+                  gitRepos,
+                };
                 triggerBlobDownload(
                   new Blob([JSON.stringify(payload, null, 2)], {
                     type: "application/json;charset=utf-8",

@@ -181,7 +181,7 @@ export interface WorkspaceOverlaysProps {
   createNewSession: () => void;
   setIsSemanticMapOpen: (open: boolean) => void;
   setIsBranchTreeOpen: (open: boolean) => void;
-  setIsBenchmarking: (open: boolean) => void;
+  enterBenchmarkMode: () => void;
   setIsOpenSourceInterfacesOpen: (open: boolean) => void;
   setDiffReviewState: React.Dispatch<
     React.SetStateAction<{
@@ -194,8 +194,9 @@ export interface WorkspaceOverlaysProps {
   handleCompactContext: () => void;
   setSelectedTraceMessage: (msg: Message | null) => void;
   setSelectedTraceTurn: (turn: number | null) => void;
-  setRightSidebarOpen: (open: boolean) => void;
-  setRightSidebarTab: (tab: "session" | "doc" | "lab") => void;
+  openRightPanel: (tab?: "session" | "doc" | "lab", labSubTab?: "sandbox" | "browser") => void;
+  unlockArtifacts: () => void;
+  unlockLab: () => void;
   selectSlashCommand: (cmd: string) => void;
   openCreateProjectModal: () => void;
   projectImportInputRef: React.RefObject<HTMLInputElement | null>;
@@ -335,14 +336,15 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
   createNewSession,
   setIsSemanticMapOpen,
   setIsBranchTreeOpen,
-  setIsBenchmarking,
+  enterBenchmarkMode,
   setIsOpenSourceInterfacesOpen,
   setDiffReviewState,
   handleCompactContext,
   setSelectedTraceMessage,
   setSelectedTraceTurn,
-  setRightSidebarOpen,
-  setRightSidebarTab,
+  openRightPanel,
+  unlockArtifacts,
+  unlockLab,
   selectSlashCommand,
   openCreateProjectModal,
   projectImportInputRef,
@@ -672,7 +674,7 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
             onNewChat={createNewSession}
             onOpenSemanticMap={() => setIsSemanticMapOpen(true)}
             onOpenBranchTree={() => setIsBranchTreeOpen(true)}
-            onOpenBenchmarking={() => setIsBenchmarking(true)}
+            onOpenBenchmarking={() => enterBenchmarkMode()}
             onOpenKnowledgeHub={() => setIsKnowledgeHubOpen(true)}
             onOpenSettings={() => setIsSettingsOpen(true)}
             onOpenOpenSourceInterfaces={() => setIsOpenSourceInterfacesOpen(true)}
@@ -743,9 +745,19 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
                 );
               }
             }}
+            onOpenArtifacts={() => {
+              unlockArtifacts();
+              openRightPanel("doc");
+              toast.success("Opened Artifacts, Canvas & LaTeX workstation.");
+            }}
+            onOpenLab={() => {
+              unlockLab();
+              openRightPanel("lab", "sandbox");
+              toast.success("Opened Sandbox Terminal & Workspace Lab.");
+            }}
             onOpenGitVcs={() => {
-              setRightSidebarOpen(true);
-              setRightSidebarTab("doc");
+              unlockArtifacts();
+              openRightPanel("doc");
               if (gitOpenTimerRef.current) clearTimeout(gitOpenTimerRef.current);
               gitOpenTimerRef.current = setTimeout(() => {
                 gitOpenTimerRef.current = null;

@@ -10,6 +10,7 @@
  */
 
 import { normalizeSafeVirtualPath } from './serverSecurity';
+import { getAllGitRepos, getGitRepo, saveGitRepo } from './db';
 
 export interface GitAuthor {
   name: string;
@@ -79,6 +80,122 @@ async function computeSha1(data: string): Promise<string> {
 
 const STORAGE_PREFIX = 'uaw_git_repo_';
 
+function isPlainRecord(val: unknown): val is Record<string, any> {
+  return Boolean(val && typeof val === 'object' && !Array.isArray(val));
+}
+
+export function parseValidGitRepoState(raw: unknown, fallbackId = ''): GitRepoState | null {
+  if (!isPlainRecord(raw)) return null;
+  if (
+    typeof raw.head !== 'string' ||
+    !isPlainRecord(raw.branches) ||
+    !isPlainRecord(raw.commits) ||
+    !isPlainRecord(raw.blobs) ||
+    !isPlainRecord(raw.workingFiles)
+  ) {
+    return null;
+  }
+  const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : fallbackId;
+  if (!id) return null;
+  return {
+    id,
+    head: raw.head,
+    branches: { ...raw.branches },
+    commits: { ...raw.commits },
+    blobs: { ...raw.blobs },
+    workingFiles: { ...raw.workingFiles },
+    updatedAt: typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : Date.now(),
+  };
+}
+
+export async function migrateAllLegacyGitRepos(): Promise<number> {
+  if (typeof localStorage === 'undefined') return 0;
+  let migrated = 0;
+  try {
+    const keys: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(STORAGE_PREFIX)) {
+        keys.push(k);
+      }
+    }
+    for (const key of keys) {
+      const repoId = key.slice(STORAGE_PREFIX.length);
+      if (!repoId) continue;
+      try {
+        const serialized = localStorage.getItem(key);
+        if (serialized) {
+          const parsed = parseValidGitRepoState(JSON.parse(serialized), repoId);
+          if (parsed && typeof indexedDB !== 'undefined') {
+            const existing = await getGitRepo(repoId);
+            if (!existing) {
+              await saveGitRepo(parsed);
+            }
+            migrated++;
+          }
+        }
+        if (typeof indexedDB !== 'undefined') {
+          localStorage.removeItem(key);
+        }
+      } catch {
+        if (typeof indexedDB !== 'undefined') {
+          localStorage.removeItem(key);
+        }
+      }
+    }
+  } catch {
+    // ignore localStorage iteration errors
+  }
+  return migrated;
+}
+
+export async function exportAllGitRepos(): Promise<GitRepoState[]> {
+  await migrateAllLegacyGitRepos();
+  if (typeof indexedDB !== 'undefined') {
+    const stored = await getAllGitRepos();
+    return stored
+      .map((r) => parseValidGitRepoState(r, r.id))
+      .filter((r): r is GitRepoState => r !== null);
+  }
+  const repos: GitRepoState[] = [];
+  if (typeof localStorage !== 'undefined') {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(STORAGE_PREFIX)) {
+        const repoId = k.slice(STORAGE_PREFIX.length);
+        try {
+          const raw = localStorage.getItem(k);
+          const valid = raw ? parseValidGitRepoState(JSON.parse(raw), repoId) : null;
+          if (valid) repos.push(valid);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  return repos;
+}
+
+export async function importGitRepos(rawRepos: unknown[]): Promise<number> {
+  if (!Array.isArray(rawRepos)) return 0;
+  let imported = 0;
+  for (const item of rawRepos) {
+    const valid = parseValidGitRepoState(item);
+    if (!valid) continue;
+    if (typeof indexedDB !== 'undefined') {
+      await saveGitRepo(valid);
+    } else if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem(`${STORAGE_PREFIX}${valid.id}`, JSON.stringify(valid));
+      } catch {
+        // ignore quota errors
+      }
+    }
+    imported++;
+  }
+  return imported;
+}
+
 export class InBrowserGit {
   private repoId: string;
   private state: GitRepoState | null = null;
@@ -92,39 +209,41 @@ export class InBrowserGit {
   }
 
   /**
-   * Load state from local storage or memory
+   * Load state from IndexedDB (migrating legacy localStorage once) or memory
    */
   public async load(): Promise<GitRepoState> {
     if (this.state) return this.state;
 
-    try {
-      const serialized = localStorage.getItem(this.getStorageKey());
-      if (serialized) {
-        const parsed = JSON.parse(serialized);
-        if (
-          parsed &&
-          typeof parsed === 'object' &&
-          !Array.isArray(parsed) &&
-          typeof parsed.head === 'string' &&
-          parsed.branches &&
-          typeof parsed.branches === 'object' &&
-          !Array.isArray(parsed.branches) &&
-          parsed.commits &&
-          typeof parsed.commits === 'object' &&
-          !Array.isArray(parsed.commits) &&
-          parsed.blobs &&
-          typeof parsed.blobs === 'object' &&
-          !Array.isArray(parsed.blobs) &&
-          parsed.workingFiles &&
-          typeof parsed.workingFiles === 'object' &&
-          !Array.isArray(parsed.workingFiles)
-        ) {
-          this.state = parsed as GitRepoState;
+    if (typeof indexedDB !== 'undefined') {
+      try {
+        const fromDb = await getGitRepo(this.repoId);
+        const validatedDb = parseValidGitRepoState(fromDb, this.repoId);
+        if (validatedDb) {
+          this.state = validatedDb;
           return this.state;
+        }
+      } catch (e) {
+        console.warn('[GitEngine] Failed to read from IndexedDB:', e);
+      }
+    }
+
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const serialized = localStorage.getItem(this.getStorageKey());
+        if (serialized) {
+          const validated = parseValidGitRepoState(JSON.parse(serialized), this.repoId);
+          if (validated) {
+            this.state = validated;
+            if (typeof indexedDB !== 'undefined') {
+              await saveGitRepo(validated).catch(() => {});
+              localStorage.removeItem(this.getStorageKey());
+            }
+            return this.state;
+          }
         }
       }
     } catch (e) {
-      console.warn('[GitEngine] Failed to read from localStorage:', e);
+      console.warn('[GitEngine] Failed to read legacy Git state from localStorage:', e);
     }
 
     // Initialize default repo state
@@ -145,13 +264,22 @@ export class InBrowserGit {
   }
 
   /**
-   * Persist repo state to storage
+   * Persist repo state to IndexedDB (or fallback localStorage when IndexedDB is unavailable)
    */
   private async persist(): Promise<void> {
     if (!this.state) return;
     this.state.updatedAt = Date.now();
     try {
-      localStorage.setItem(this.getStorageKey(), JSON.stringify(this.state));
+      if (typeof indexedDB !== 'undefined') {
+        await saveGitRepo(this.state);
+        if (typeof localStorage !== 'undefined') {
+          try {
+            localStorage.removeItem(this.getStorageKey());
+          } catch {}
+        }
+      } else if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(this.getStorageKey(), JSON.stringify(this.state));
+      }
     } catch (e) {
       console.error('[GitEngine] Failed to persist state:', e);
     }

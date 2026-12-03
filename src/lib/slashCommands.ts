@@ -96,6 +96,8 @@ Here are the interactive commands you can run directly inside the composer:
 *   **/knowledge** — Open the Knowledge Hub for reference notes and vector RAG context.
 *   **/benchmark** — Toggle the Multi-Model Benchmarking Lab.
 *   **/browse <url_or_query>** — Open the Unified Web Reader to inspect or fetch documentation.
+*   **/artifacts** — Open the Chat Artifacts, Canvas, LaTeX & Git workstation.
+*   **/lab** — Open the Sandbox Terminal, Workspace Files & Unified Web Reader.
 *   **/summarize** or **/draft** — Compile a structured Markdown digest into the Document Workstation.
 *   **/compact** — Condense intermediate conversation turns into a high-density memory checkpoint.
 *   **/diff** — Compare the latest model code block against your active draft.

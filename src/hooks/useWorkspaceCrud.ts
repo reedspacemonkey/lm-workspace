@@ -34,6 +34,8 @@ import {
   serializeProjectBundle,
   triggerBlobDownload,
 } from "../lib/workspaceArchive";
+import { exportAllGitRepos } from "../lib/gitEngine";
+import { getWasmShell } from "../lib/webcontainer";
 
 export interface UseWorkspaceCrudParams {
   sessions: db.ChatSession[];
@@ -662,12 +664,18 @@ export function useWorkspaceCrud({
         };
         await db.saveProject(importedProject);
 
+        const validFolderIds = new Set(folders.map((f) => f.id));
         let sessionCount = 0;
         for (const s of data.sessions) {
+          const safeFolderId =
+            typeof s.folderId === "string" && validFolderIds.has(s.folderId)
+              ? s.folderId
+              : undefined;
           await db.saveSession({
             ...s,
             id: crypto.randomUUID(),
             projectId: newId,
+            folderId: safeFolderId,
             updatedAt: s.updatedAt || Date.now(),
           });
           sessionCount++;
@@ -699,7 +707,7 @@ export function useWorkspaceCrud({
         toast.error(`Failed to import project: ${err.message || "Unknown error"}`);
       }
     },
-    [broadcastSyncSignal, projects, setActiveProjectId, setKnowledge, setProjects, setSessions]
+    [broadcastSyncSignal, folders, projects, setActiveProjectId, setKnowledge, setProjects, setSessions]
   );
 
   const exportKnowledgeBase = useCallback(() => {
@@ -928,7 +936,18 @@ export function useWorkspaceCrud({
   const downloadFolderAsZip = useCallback(
     async (folderId?: string) => {
       const timestamp = createTimestampedSlug();
-      const backup = buildFolderBackupPayload(folders, sessions, folderId);
+      let workspaceFiles: Record<string, import("../lib/wasmShell").VirtualFsNode> | undefined;
+      let gitRepos: import("../lib/gitEngine").GitRepoState[] | undefined;
+      if (!folderId) {
+        const shell = getWasmShell();
+        await shell.ensureHydrated();
+        workspaceFiles = shell.exportSnapshot();
+        gitRepos = await exportAllGitRepos();
+      }
+      const backup = buildFolderBackupPayload(folders, sessions, folderId, {
+        workspaceFiles,
+        gitRepos,
+      });
       const folderToExport = folderId ? folders.find((f) => f.id === folderId) : undefined;
       const zipName = folderToExport
         ? `lm_workspace_folder_${sanitizeFileSlug(folderToExport.name, "folder").toLowerCase()}_${timestamp}.zip`
@@ -938,6 +957,8 @@ export function useWorkspaceCrud({
         sessions: backup.sessions,
         includeMetadata: appSettings.includeExportMetadata !== false,
         jsonBackup: backup,
+        workspaceFiles,
+        gitRepos,
       });
       triggerBlobDownload(content, zipName);
     },
@@ -997,21 +1018,13 @@ export function useWorkspaceCrud({
   const deleteFolder = useCallback(
     async (id: string) => {
       const idsToDelete = getNestedFolderIds(folders, id);
-      setFolders((prev) => prev.filter((f) => !idsToDelete.includes(f.id)));
-      setSessions((prev) => {
-        let changed = false;
-        const next = prev.map((s) => {
-          if (s.folderId && idsToDelete.includes(s.folderId)) {
-            changed = true;
-            return { ...s, folderId: undefined };
-          }
-          return s;
-        });
-        if (changed) {
-          next.filter((s) => s.folderId === undefined).forEach((s) => db.saveSession(s));
-        }
-        return next;
-      });
+      const deletedSet = new Set(idsToDelete);
+      setFolders((prev) => prev.filter((f) => !deletedSet.has(f.id)));
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.folderId && deletedSet.has(s.folderId) ? { ...s, folderId: undefined } : s
+        )
+      );
       for (const dId of idsToDelete) {
         await db.deleteFolder(dId);
       }

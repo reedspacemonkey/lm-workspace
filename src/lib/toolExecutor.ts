@@ -36,6 +36,11 @@ export type RequestToolApprovalFn = (
 
 export interface ToolExecutionDependencies {
   getWebContainer?: () => Promise<any>;
+  executeVirtualCommand?: (
+    command: string
+  ) => Promise<{ output: string; exitCode: number; truncated?: boolean }>;
+  writeVirtualFile?: (path: string, contents: string) => Promise<void>;
+  readVirtualFile?: (path: string) => Promise<string>;
   listVirtualFiles?: (dir: string) => Promise<string[]>;
   removeVirtualFile?: (path: string) => Promise<boolean>;
   runPythonCode?: (code: string) => Promise<{ stdout?: string; stderr?: string; result?: any }>;
@@ -71,6 +76,13 @@ export interface ToolBatchResult {
   functionResponses: ToolCallResponseEntry[];
   anyFailures: boolean;
   statusBanner: string;
+}
+
+export function hasPythonStderrError(stderr?: string): boolean {
+  if (!stderr || typeof stderr !== "string") return false;
+  return /(?:traceback\s*\(most recent call last\)|^\s*[a-z_][\w.]*(?:error|exception|exit|interrupt)\b(?::|\s|$)|\b(?:systemexit|keyboardinterrupt|syntaxerror|nameerror|typeerror|valueerror|runtimeerror|importerror|modulenotfounderror|keyerror|indexerror|attributeerror|zerodivisionerror|assertionerror|memoryerror|recursionerror|overflowerror|oserror|ioerror|filenotfounderror)\b|\berror\b|\bexception\b)/im.test(
+    stderr
+  );
 }
 
 function defaultDispatchWorkspaceEvent(action: "write" | "delete", path: string) {
@@ -166,34 +178,53 @@ export async function executeSingleAgentToolCall(
           error: "Tool execution denied by user via HITL Permission Gate.",
         };
       } else {
-        const getWC =
-          ctx.deps?.getWebContainer ??
-          (async () => (await import("./webcontainer")).getWebContainer());
-        const wc = await getWC();
-        const shell = await wc.spawn("jsh", ["-c", args.command]);
-
         let output = "";
         let outputTruncated = false;
-        const pipePromise = shell.output
-          .pipeTo(
-            new WritableStream({
-              write(data) {
-                if (outputTruncated) return;
-                const chunk = String(data);
-                if (output.length + chunk.length > MAX_TOOL_TERMINAL_OUTPUT_CHARS) {
-                  output +=
-                    chunk.slice(0, Math.max(0, MAX_TOOL_TERMINAL_OUTPUT_CHARS - output.length)) +
-                    "\n...[output truncated at 256 KB]";
-                  outputTruncated = true;
-                } else {
-                  output += chunk;
-                }
-              },
-            })
-          )
-          .catch(() => {});
-        const exitCode = await shell.exit;
-        await Promise.race([pipePromise, new Promise<void>((r) => setTimeout(r, 40))]);
+        let exitCode = 0;
+
+        if (ctx.deps?.executeVirtualCommand) {
+          const execRes = await ctx.deps.executeVirtualCommand(args.command);
+          output = execRes.output || "";
+          exitCode = execRes.exitCode;
+          outputTruncated = Boolean(execRes.truncated);
+        } else if (ctx.deps?.getWebContainer) {
+          const wc = await ctx.deps.getWebContainer();
+          const shell = await wc.spawn("jsh", ["-c", args.command]);
+          const pipePromise = shell.output
+            .pipeTo(
+              new WritableStream({
+                write(data) {
+                  if (outputTruncated) return;
+                  const chunk = String(data);
+                  if (output.length + chunk.length > MAX_TOOL_TERMINAL_OUTPUT_CHARS) {
+                    output +=
+                      chunk.slice(0, Math.max(0, MAX_TOOL_TERMINAL_OUTPUT_CHARS - output.length)) +
+                      "\n...[output truncated at 256 KB]";
+                    outputTruncated = true;
+                  } else {
+                    output += chunk;
+                  }
+                },
+              })
+            )
+            .catch(() => {});
+          exitCode = await shell.exit;
+          await Promise.race([pipePromise, new Promise<void>((r) => setTimeout(r, 40))]);
+        } else {
+          const { executeVirtualCommand } = await import("./webcontainer");
+          const execRes = await executeVirtualCommand(
+            args.command,
+            MAX_TOOL_TERMINAL_OUTPUT_CHARS
+          );
+          output = execRes.output;
+          exitCode = execRes.exitCode;
+          outputTruncated = Boolean(execRes.truncated);
+        }
+
+        if (exitCode === 0) {
+          dispatchEvent("write", ".");
+        }
+
         functionResult = {
           output,
           exitCode,
@@ -227,20 +258,22 @@ export async function executeSingleAgentToolCall(
             error: "File write denied by user via HITL Permission Gate.",
           };
         } else {
-          const getWC =
-            ctx.deps?.getWebContainer ??
-            (async () => (await import("./webcontainer")).getWebContainer());
-          const wc = await getWC();
-
-          const pathParts = safePath.split("/");
-          if (pathParts.length > 1) {
-            const dir = pathParts.slice(0, -1).join("/");
-            if (dir) {
-              await wc.spawn("mkdir", ["-p", dir]).then((p: any) => p.exit);
+          if (ctx.deps?.writeVirtualFile) {
+            await ctx.deps.writeVirtualFile(safePath, String(args.content));
+          } else if (ctx.deps?.getWebContainer) {
+            const wc = await ctx.deps.getWebContainer();
+            const pathParts = safePath.split("/");
+            if (pathParts.length > 1) {
+              const dir = pathParts.slice(0, -1).join("/");
+              if (dir) {
+                await wc.spawn("mkdir", ["-p", dir]).then((p: any) => p.exit);
+              }
             }
+            await wc.fs.writeFile(safePath, args.content);
+          } else {
+            const { writeVirtualFile } = await import("./webcontainer");
+            await writeVirtualFile(safePath, String(args.content));
           }
-
-          await wc.fs.writeFile(safePath, args.content);
           dispatchEvent("write", safePath);
           functionResult = { success: true, path: safePath };
         }
@@ -253,11 +286,16 @@ export async function executeSingleAgentToolCall(
           error: "Invalid file path: traversal segments or null bytes are not permitted.",
         };
       } else {
-        const getWC =
-          ctx.deps?.getWebContainer ??
-          (async () => (await import("./webcontainer")).getWebContainer());
-        const wc = await getWC();
-        const rawContent = await wc.fs.readFile(safePath, "utf8");
+        let rawContent: string;
+        if (ctx.deps?.readVirtualFile) {
+          rawContent = await ctx.deps.readVirtualFile(safePath);
+        } else if (ctx.deps?.getWebContainer) {
+          const wc = await ctx.deps.getWebContainer();
+          rawContent = await wc.fs.readFile(safePath, "utf8");
+        } else {
+          const { readVirtualFile } = await import("./webcontainer");
+          rawContent = await readVirtualFile(safePath);
+        }
         const content =
           typeof rawContent === "string" && rawContent.length > MAX_TOOL_READ_FILE_CHARS
             ? `${rawContent.slice(0, MAX_TOOL_READ_FILE_CHARS)}\n...[file truncated at 1 MB]`
@@ -403,7 +441,7 @@ export async function executeSingleAgentToolCall(
         ctx.deps?.runPythonCode ??
         (async (code: string) => (await import("./pythonRunner")).runPythonCode(code));
       const pyRes = await runPy(args.code);
-      const hasErr = !!(pyRes.stderr && pyRes.stderr.toLowerCase().includes("error"));
+      const hasErr = hasPythonStderrError(pyRes.stderr);
       functionResult = {
         stdout: pyRes.stdout,
         stderr: pyRes.stderr,

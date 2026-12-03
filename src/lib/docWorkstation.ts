@@ -376,7 +376,7 @@ export function detectDocTypeFromContent(content: string): DocType {
   if (content.includes("\\documentclass") || content.includes("\\section{")) {
     return "latex";
   }
-  if (content.startsWith("<div") || content.startsWith("<section")) {
+  if (/^<(?:!doctype|html|head|body|div|section|main|article|script|style|svg)\b/i.test(content.trim())) {
     return "html_jsx";
   }
   if (content.includes("\n---\n") || content.includes("\n---\r\n")) {
@@ -508,22 +508,89 @@ export function parseDocSlides(docContent: string): string[] {
   return docContent.split(/\n---\s*/);
 }
 
-export function wrapLatexDocumentSource(docContent: string): string {
+const MANAGED_LATEX_PACKAGES = [
+  "amsmath",
+  "amssymb",
+  "geometry",
+  "hyperref",
+  "graphicx",
+  "listings",
+  "booktabs",
+  "microtype",
+] as const;
+
+export function wrapLatexDocumentSource(
+  docContent: string,
+  enabledPackages?: ReadonlyArray<string>
+): string {
+  const normalizedPkgSet = enabledPackages
+    ? new Set(enabledPackages.map((p) => p.trim()).filter(Boolean))
+    : null;
+
   if (docContent.includes("\\documentclass")) {
-    return docContent;
+    if (!normalizedPkgSet) {
+      return docContent;
+    }
+    const beginMarker = "\\begin{document}";
+    const beginIdx = docContent.indexOf(beginMarker);
+    if (beginIdx === -1) {
+      return docContent;
+    }
+    let preamble = docContent.slice(0, beginIdx);
+    const body = docContent.slice(beginIdx);
+
+    preamble = preamble.replace(
+      /^[ \t]*\\usepackage(?:\[[^\]]*\])?\{([^}]+)\}[ \t]*(?:\r?\n)?/gm,
+      (fullMatch, rawList: string) => {
+        const pkgs = rawList
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const kept = pkgs.filter(
+          (pkg) =>
+            !MANAGED_LATEX_PACKAGES.includes(
+              pkg as (typeof MANAGED_LATEX_PACKAGES)[number]
+            ) || normalizedPkgSet.has(pkg)
+        );
+        if (kept.length === 0) return "";
+        if (kept.length === pkgs.length) return fullMatch;
+        return `\\usepackage{${kept.join(",")}}\n`;
+      }
+    );
+
+    const missing = Array.from(normalizedPkgSet).filter(
+      (pkg) => !new RegExp(`\\usepackage(?:\\[[^\\]]*\\])?\\{[^}]*\\b${pkg}\\b[^}]*\\}`).test(preamble)
+    );
+    if (missing.length > 0) {
+      const additions = missing.map((pkg) => `\\usepackage{${pkg}}`).join("\n");
+      preamble = `${preamble.trimEnd()}\n${additions}\n\n`;
+    }
+    return `${preamble}${body}`;
   }
+
+  const usePkgLines: string[] = ["\\usepackage[utf8]{inputenc}"];
+  if (!normalizedPkgSet) {
+    usePkgLines.push(
+      "\\usepackage{amsmath,amssymb,amsthm}",
+      "\\usepackage{geometry}",
+      "\\usepackage{graphicx}",
+      "\\usepackage{booktabs}",
+      "\\usepackage{microtype}",
+      "\\usepackage{hyperref}"
+    );
+  } else {
+    for (const pkg of normalizedPkgSet) {
+      usePkgLines.push(`\\usepackage{${pkg}}`);
+    }
+  }
+
+  const hasGeometry = !normalizedPkgSet || normalizedPkgSet.has("geometry");
+  const hasHyperref = !normalizedPkgSet || normalizedPkgSet.has("hyperref");
+
   return `\\documentclass[11pt,a4paper]{article}
-\\usepackage[utf8]{inputenc}
-\\usepackage{amsmath,amssymb,amsthm}
-\\usepackage{geometry}
-\\usepackage{graphicx}
-\\usepackage{booktabs}
-\\usepackage{microtype}
-\\usepackage{hyperref}
+${usePkgLines.join("\n")}
 
-\\geometry{margin=1in}
-\\hypersetup{colorlinks=true, linkcolor=blue, citecolor=blue, urlcolor=blue}
-
+${hasGeometry ? "\\geometry{margin=1in}\n" : ""}${hasHyperref ? "\\hypersetup{colorlinks=true, linkcolor=blue, citecolor=blue, urlcolor=blue}\n" : ""}
 \\title{Manuscript Document Draft}
 \\author{Universal Agentic Workspace}
 \\date{\\today}
@@ -540,9 +607,12 @@ ${docContent}
 `;
 }
 
-export function buildLatexPackageFiles(docContent: string): Record<string, string> {
+export function buildLatexPackageFiles(
+  docContent: string,
+  enabledPackages?: ReadonlyArray<string>
+): Record<string, string> {
   return {
-    "main.tex": wrapLatexDocumentSource(docContent),
+    "main.tex": wrapLatexDocumentSource(docContent, enabledPackages),
     "references.bib": `@article{workspace2026,
   author = {LM Workspace Research},
   title = {Interactive Local-First Agentic Workspaces},
@@ -579,38 +649,145 @@ echo "Compilation complete: main.pdf generated."
   };
 }
 
+export const SELF_CONTAINED_SANDBOX_UTILITY_CSS = `
+  *, *::before, *::after { box-sizing: border-box; }
+  html { color-scheme: light dark; }
+  body {
+    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background-color: transparent;
+    color: #1e293b;
+    margin: 0;
+    padding: 1.25rem;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  @media (prefers-color-scheme: dark) {
+    body { color: #f4f4f5; }
+  }
+  .space-y-2 > * + * { margin-top: 0.5rem; }
+  .space-y-3 > * + * { margin-top: 0.75rem; }
+  .space-y-4 > * + * { margin-top: 1rem; }
+  .space-y-6 > * + * { margin-top: 1.5rem; }
+  .max-w-sm { max-width: 24rem; }
+  .max-w-md { max-width: 28rem; }
+  .max-w-lg { max-width: 32rem; }
+  .max-w-xl { max-width: 36rem; }
+  .mx-auto { margin-left: auto; margin-right: auto; }
+  .w-full { width: 100%; }
+  .mt-1 { margin-top: 0.25rem; }
+  .mt-2 { margin-top: 0.5rem; }
+  .mt-3 { margin-top: 0.75rem; }
+  .mt-4 { margin-top: 1rem; }
+  .mb-2 { margin-bottom: 0.5rem; }
+  .mb-4 { margin-bottom: 1rem; }
+  .p-2 { padding: 0.5rem; }
+  .p-3 { padding: 0.75rem; }
+  .p-4 { padding: 1rem; }
+  .p-5 { padding: 1.25rem; }
+  .p-6 { padding: 1.5rem; }
+  .px-3 { padding-left: 0.75rem; padding-right: 0.75rem; }
+  .py-1\.5 { padding-top: 0.375rem; padding-bottom: 0.375rem; }
+  .py-2 { padding-top: 0.5rem; padding-bottom: 0.5rem; }
+  .flex { display: flex; }
+  .inline-flex { display: inline-flex; }
+  .flex-col { flex-direction: column; }
+  .flex-wrap { flex-wrap: wrap; }
+  .items-center { align-items: center; }
+  .justify-between { justify-content: space-between; }
+  .justify-center { justify-content: center; }
+  .grid { display: grid; }
+  .grid-cols-1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
+  .grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .grid-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .gap-1\.5 { gap: 0.375rem; }
+  .gap-2 { gap: 0.5rem; }
+  .gap-2\.5 { gap: 0.625rem; }
+  .gap-3 { gap: 0.75rem; }
+  .gap-4 { gap: 1rem; }
+  .rounded { border-radius: 0.25rem; }
+  .rounded-md { border-radius: 0.375rem; }
+  .rounded-lg { border-radius: 0.5rem; }
+  .rounded-xl { border-radius: 0.75rem; }
+  .rounded-2xl { border-radius: 1rem; }
+  .rounded-full { border-radius: 9999px; }
+  .border { border-width: 1px; border-style: solid; border-color: rgba(148, 163, 184, 0.35); }
+  .border-slate-200 { border-color: #e2e8f0; }
+  .border-slate-200\/70 { border-color: rgba(226, 232, 240, 0.7); }
+  .border-indigo-500\/25 { border-color: rgba(99, 102, 241, 0.25); }
+  .bg-white { background-color: #ffffff; }
+  .bg-white\/60 { background-color: rgba(255, 255, 255, 0.6); }
+  .bg-slate-50 { background-color: #f8fafc; }
+  .bg-slate-100 { background-color: #f1f5f9; }
+  .bg-slate-900 { background-color: #0f172a; }
+  .bg-indigo-600 { background-color: #4f46e5; }
+  .bg-emerald-600 { background-color: #059669; }
+  .bg-gradient-to-br { background-image: linear-gradient(to bottom right, var(--tw-gradient-from, rgba(99, 102, 241, 0.1)), var(--tw-gradient-to, rgba(20, 184, 166, 0.05))); }
+  .from-indigo-500\/10 { --tw-gradient-from: rgba(99, 102, 241, 0.1); }
+  .to-teal-500\/5 { --tw-gradient-to: rgba(20, 184, 166, 0.05); }
+  .font-sans { font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; }
+  .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+  .text-\[11px\] { font-size: 11px; line-height: 1.4; }
+  .text-xs { font-size: 0.75rem; line-height: 1rem; }
+  .text-sm { font-size: 0.875rem; line-height: 1.25rem; }
+  .text-base { font-size: 1rem; line-height: 1.5rem; }
+  .text-lg { font-size: 1.125rem; line-height: 1.75rem; }
+  .text-xl { font-size: 1.25rem; line-height: 1.75rem; }
+  .font-medium { font-weight: 500; }
+  .font-semibold { font-weight: 600; }
+  .font-bold { font-weight: 700; }
+  .leading-relaxed { line-height: 1.625; }
+  .tabular-nums { font-variant-numeric: tabular-nums; }
+  .text-white { color: #ffffff; }
+  .text-slate-400 { color: #94a3b8; }
+  .text-slate-500 { color: #64748b; }
+  .text-slate-600 { color: #475569; }
+  .text-slate-800 { color: #1e293b; }
+  .text-slate-900 { color: #0f172a; }
+  .text-indigo-600 { color: #4f46e5; }
+  .text-emerald-600 { color: #059669; }
+  .shadow-sm { box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.05); }
+  .transition-all { transition: all 0.2s ease; }
+  button { font-family: inherit; cursor: pointer; }
+  @media (prefers-color-scheme: dark) {
+    .dark\:bg-slate-900\/50 { background-color: rgba(15, 23, 42, 0.5); }
+    .dark\:border-slate-700\/60 { border-color: rgba(51, 65, 85, 0.6); }
+    .dark\:text-slate-100 { color: #f1f5f9; }
+    .dark\:text-slate-300 { color: #cbd5e1; }
+    .dark\:text-slate-400 { color: #94a3b8; }
+    .dark\:text-indigo-400 { color: #818cf8; }
+    .dark\:text-emerald-400 { color: #34d399; }
+    .dark\:text-zinc-100 { color: #f4f4f5; }
+  }
+`;
+
+export function stripUnCorpCdnScripts(html: string): string {
+  return html
+    .replace(
+      /<script\b[^>]*\bsrc=["']https?:\/\/cdn\.tailwindcss\.com[^"']*["'][^>]*>\s*<\/script>/gi,
+      ""
+    )
+    .replace(
+      /<script\b[^>]*\bsrc=["']https?:\/\/(?:unpkg\.com|cdn\.jsdelivr\.net)[^"']*["'][^>]*>\s*<\/script>/gi,
+      ""
+    );
+}
+
 export function buildDocSandboxSrcdoc(docContent: string): string {
+  const sanitizedContent = stripUnCorpCdnScripts(docContent);
   return `
       <!DOCTYPE html>
       <html>
         <head>
           <meta charset="utf-8">
-          <script src="https://cdn.tailwindcss.com"></script>
           <script>
-            tailwind.config = {
-              theme: {
-                extend: {
-                  colors: {
-                    primary: '#059669',
-                  }
-                }
-              }
-            }
+            window.tailwind = window.tailwind || { config: {} };
           </script>
           <style>
-            body {
-              font-family: system-ui, -apple-system, sans-serif;
-              background-color: transparent;
-              margin: 0;
-              padding: 1.25rem;
-            }
-            * {
-              transition: background-color 0.2s, border-color 0.2s;
-            }
+            ${SELF_CONTAINED_SANDBOX_UTILITY_CSS}
           </style>
         </head>
         <body class="text-slate-800 dark:text-zinc-100">
-          ${docContent}
+          ${sanitizedContent}
         </body>
       </html>
     `;
@@ -748,17 +925,14 @@ export function renderDocPrintHtml(params: {
         <head>
           <meta charset="utf-8">
           <title>LM Workspace Document Export</title>
-          <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.8/dist/katex.min.css">
           <style>
-            @import url('https://fonts.googleapis.com/css2?family=Lora:ital,wght@0,400;0,600;1,400&family=JetBrains+Mono:wght@400;500&display=swap');
-
             @page {
               size: A4 portrait;
               margin: 18mm 16mm;
             }
 
             body {
-              font-family: "Lora", Georgia, Cambria, serif;
+              font-family: Georgia, Cambria, "Times New Roman", serif;
               line-height: 1.68;
               color: #111827;
               padding: 1.5rem;

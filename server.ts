@@ -10,6 +10,7 @@ import { GoogleGenAI, ThinkingLevel, Modality } from "@google/genai";
 import {
   resolveGeminiModelAlias,
   resolveThinkingLevelName,
+  resolveThinkingMaxOutputTokens,
   validateMcpHttpUrl,
   sanitizeStdioMcpSpec,
   sanitizeSyncConnectionParams,
@@ -65,6 +66,7 @@ app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 app.use((_req, res, next) => {
   res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
   res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+  res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
   next();
@@ -519,9 +521,8 @@ app.post("/api/chat/stream", enforceApiRateLimit(llmRateLimiter), async (req, re
   }
 
   const activeModel = resolveGeminiModelAlias(params?.model);
-  const thinkingLevel = toThinkingLevelEnum(
-    resolveThinkingLevelName(params?.thinking, activeModel)
-  );
+  const thinkingLevelName = resolveThinkingLevelName(params?.thinking, activeModel);
+  const thinkingLevel = toThinkingLevelEnum(thinkingLevelName);
   const sanitizedStreamConfig = sanitizeGenerationConfig(params) || {};
 
   let finalSystemInstruction =
@@ -579,7 +580,10 @@ app.post("/api/chat/stream", enforceApiRateLimit(llmRateLimiter), async (req, re
             temperature: sanitizedStreamConfig.temperature,
             topP: sanitizedStreamConfig.topP,
             topK: sanitizedStreamConfig.topK,
-            maxOutputTokens: isThinkingActive ? undefined : sanitizedStreamConfig.maxOutputTokens,
+            maxOutputTokens: resolveThinkingMaxOutputTokens(
+              sanitizedStreamConfig.maxOutputTokens,
+              thinkingLevelName
+            ),
             stopSequences: sanitizedStreamConfig.stopSequences,
             thinkingConfig: isThinkingActive ? { thinkingLevel } : undefined,
             tools: tools.length > 0 ? tools : undefined,
@@ -636,6 +640,11 @@ app.post("/api/chat/stream", enforceApiRateLimit(llmRateLimiter), async (req, re
           );
         }
 
+        const fallbackThinkingLevelName = resolveThinkingLevelName(
+          params?.thinking,
+          "gemini-3.1-flash-lite"
+        );
+        const fallbackThinkingLevel = toThinkingLevelEnum(fallbackThinkingLevelName);
         const fallbackStream = await executeWithRetry(
           "Stream Fallback",
           () =>
@@ -650,8 +659,14 @@ app.post("/api/chat/stream", enforceApiRateLimit(llmRateLimiter), async (req, re
                 frequencyPenalty: sanitizedStreamConfig.frequencyPenalty,
                 presencePenalty: sanitizedStreamConfig.presencePenalty,
                 seed: sanitizedStreamConfig.seed,
-                maxOutputTokens: sanitizedStreamConfig.maxOutputTokens,
+                maxOutputTokens: resolveThinkingMaxOutputTokens(
+                  sanitizedStreamConfig.maxOutputTokens,
+                  fallbackThinkingLevelName
+                ),
                 stopSequences: sanitizedStreamConfig.stopSequences,
+                thinkingConfig: fallbackThinkingLevel
+                  ? { thinkingLevel: fallbackThinkingLevel }
+                  : undefined,
                 tools: tools.length > 0 ? tools : undefined,
                 safetySettings: sanitizedStreamConfig.safetySettings,
                 abortSignal: streamAbortController.signal,

@@ -6,6 +6,7 @@ let webcontainerInstance: WebContainer | null = null;
 let bootPromise: Promise<WebContainer> | null = null;
 let bootError: Error | null = null;
 let sharedShellEngine: VirtualShellEngine | null = null;
+let webcontainerFallbackActive = false;
 
 export const getWasmShell = (): VirtualShellEngine => {
   if (!sharedShellEngine) {
@@ -20,32 +21,67 @@ export const getWasmShell = (): VirtualShellEngine => {
  */
 export const isWebContainerSupported = (): boolean => {
   if (typeof window === 'undefined') return false;
-  return Boolean(window.crossOriginIsolated);
+  return Boolean(window.crossOriginIsolated) && !webcontainerFallbackActive;
 };
 
-export const getWebContainer = async (): Promise<WebContainer> => {
+export const setWebContainerFallback = (enabled: boolean): void => {
+  webcontainerFallbackActive = enabled;
+  if (enabled) {
+    bootPromise = null;
+  }
+};
+
+export const isWebContainerFallbackActive = (): boolean => webcontainerFallbackActive;
+
+export const getWebContainer = async (timeoutMs: number = 4000): Promise<WebContainer> => {
   if (webcontainerInstance) {
     return webcontainerInstance;
   }
-  
+
+  if (!isWebContainerSupported()) {
+    throw new Error('WebContainer runtime unavailable; using wasmsh fallback.');
+  }
+
   if (bootError) {
     bootError = null;
     bootPromise = null;
   }
 
   if (!bootPromise) {
-    bootPromise = WebContainer.boot()
+    const rawBoot = WebContainer.boot()
       .then((instance) => {
+        if (webcontainerFallbackActive) {
+          throw new Error('WebContainer boot superseded by wasmsh fallback.');
+        }
         webcontainerInstance = instance;
         return instance;
       })
       .catch((err) => {
-        bootError = err;
+        bootError = err instanceof Error ? err : new Error(String(err));
+        webcontainerFallbackActive = true;
         bootPromise = null;
-        throw err;
+        throw bootError;
       });
+
+    if (timeoutMs > 0) {
+      let timerId: ReturnType<typeof setTimeout> | null = null;
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timerId = setTimeout(() => {
+          const timeoutErr = new Error(`WebContainer boot timed out after ${timeoutMs}ms`);
+          bootError = timeoutErr;
+          webcontainerFallbackActive = true;
+          bootPromise = null;
+          reject(timeoutErr);
+        }, timeoutMs);
+      });
+      bootPromise = Promise.race([rawBoot, timeoutPromise]).finally(() => {
+        if (timerId !== null) clearTimeout(timerId);
+      });
+    } else {
+      bootPromise = rawBoot;
+    }
   }
-  
+
   return bootPromise;
 };
 
@@ -53,6 +89,7 @@ export const getWebContainer = async (): Promise<WebContainer> => {
  * Cleanly teardown the active WebContainer instance.
  */
 export const resetWebContainer = async (): Promise<void> => {
+  webcontainerFallbackActive = false;
   if (webcontainerInstance) {
     try {
       await webcontainerInstance.teardown();
@@ -74,11 +111,83 @@ export const writeVirtualFile = async (filePath: string, contents: string): Prom
     throw new Error('Invalid virtual file path: traversal segments or null bytes are not permitted.');
   }
   if (!isWebContainerSupported()) {
-    getWasmShell().writeFile(safePath, contents);
+    const shell = getWasmShell();
+    await shell.ensureHydrated();
+    shell.writeFile(safePath, contents);
     return;
   }
   const wc = await getWebContainer();
+  const parts = safePath.split('/');
+  if (parts.length > 1) {
+    const dir = parts.slice(0, -1).join('/');
+    if (dir) {
+      await wc.fs.mkdir(dir, { recursive: true });
+    }
+  }
   await wc.fs.writeFile(safePath, contents);
+};
+
+/**
+ * Execute a shell command inside WebContainer or the unified wasmsh + Pyodide virtual shell.
+ */
+export const executeVirtualCommand = async (
+  command: string,
+  maxOutputChars: number = 256 * 1024
+): Promise<{ output: string; exitCode: number; truncated?: boolean }> => {
+  if (!isWebContainerSupported()) {
+    const { runPythonCode } = await import('./pythonRunner');
+    const shell = getWasmShell();
+    await shell.ensureHydrated();
+    const res = await shell.execute(command, (code, onStatus) =>
+      runPythonCode(code, onStatus, 60000)
+    );
+    let combined = [res.stdout, res.stderr]
+      .filter(Boolean)
+      .join(res.stdout && res.stderr ? '\n' : '');
+    let truncated = false;
+    if (combined.length > maxOutputChars) {
+      combined =
+        combined.slice(0, maxOutputChars) + '\n...[output truncated at 256 KB]';
+      truncated = true;
+    }
+    return {
+      output: combined,
+      exitCode: res.exitCode,
+      truncated: truncated || undefined,
+    };
+  }
+
+  const wc = await getWebContainer();
+  const shell = await wc.spawn('jsh', ['-c', command]);
+
+  let output = '';
+  let truncated = false;
+  const pipePromise = shell.output
+    .pipeTo(
+      new WritableStream({
+        write(data) {
+          if (truncated) return;
+          const chunk = String(data);
+          if (output.length + chunk.length > maxOutputChars) {
+            output +=
+              chunk.slice(0, Math.max(0, maxOutputChars - output.length)) +
+              '\n...[output truncated at 256 KB]';
+            truncated = true;
+          } else {
+            output += chunk;
+          }
+        },
+      })
+    )
+    .catch(() => {});
+
+  const exitCode = await shell.exit;
+  await Promise.race([pipePromise, new Promise<void>((r) => setTimeout(r, 40))]);
+  return {
+    output,
+    exitCode,
+    truncated: truncated || undefined,
+  };
 };
 
 /**
@@ -90,7 +199,9 @@ export const readVirtualFile = async (filePath: string): Promise<string> => {
     throw new Error('Invalid virtual file path: traversal segments or null bytes are not permitted.');
   }
   if (!isWebContainerSupported()) {
-    const content = getWasmShell().readFile(safePath);
+    const shell = getWasmShell();
+    await shell.ensureHydrated();
+    const content = shell.readFile(safePath);
     if (content === null) {
       throw new Error(`ENOENT: no such file or directory '${safePath}'`);
     }
@@ -111,7 +222,9 @@ export const listVirtualFiles = async (
     throw new Error('Invalid virtual directory path: traversal segments or null bytes are not permitted.');
   }
   if (!isWebContainerSupported()) {
-    return getWasmShell().listDirEntries(safeDir);
+    const shell = getWasmShell();
+    await shell.ensureHydrated();
+    return shell.listDirEntries(safeDir);
   }
   const wc = await getWebContainer();
   try {
@@ -140,7 +253,9 @@ export const removeVirtualFile = async (targetPath: string): Promise<boolean> =>
     throw new Error('Invalid virtual target path: traversal segments or null bytes are not permitted.');
   }
   if (!isWebContainerSupported()) {
-    return getWasmShell().removePath(safePath, true);
+    const shell = getWasmShell();
+    await shell.ensureHydrated();
+    return shell.removePath(safePath, true);
   }
   const wc = await getWebContainer();
   try {

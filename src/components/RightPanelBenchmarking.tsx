@@ -27,6 +27,29 @@ import {
 import type { GenerationParams } from "@/services/geminiService";
 import { toast } from "sonner";
 
+export function buildNewBenchmarkCompetitorParams(
+  activeParams?: Partial<GenerationParams>,
+  safetySettings?: GenerationParams["safetySettings"]
+): GenerationParams {
+  return {
+    ...DEFAULT_GENERATION_PARAMS,
+    stopSequences: [...(DEFAULT_GENERATION_PARAMS.stopSequences || [])],
+    safetySettings: safetySettings ?? DEFAULT_GENERATION_PARAMS.safetySettings,
+    googleSearch: activeParams?.googleSearch ?? DEFAULT_GENERATION_PARAMS.googleSearch,
+    crossChatContext: activeParams?.crossChatContext,
+    enablePython: activeParams?.enablePython,
+    enableWorkspace: activeParams?.enableWorkspace,
+    enableUrlReader: activeParams?.enableUrlReader,
+    enableGraphing: activeParams?.enableGraphing ?? DEFAULT_GENERATION_PARAMS.enableGraphing,
+    enableHtmlWidget: activeParams?.enableHtmlWidget,
+    enableWorkspaceDocs: activeParams?.enableWorkspaceDocs ?? DEFAULT_GENERATION_PARAMS.enableWorkspaceDocs,
+    toolsJson: activeParams?.toolsJson ?? DEFAULT_GENERATION_PARAMS.toolsJson,
+    systemInstruction: activeParams?.systemInstruction ?? DEFAULT_GENERATION_PARAMS.systemInstruction,
+    customApiAddons: activeParams?.customApiAddons ? [...activeParams.customApiAddons] : undefined,
+    mcpServers: activeParams?.mcpServers ? [...activeParams.mcpServers] : undefined,
+  };
+}
+
 export interface RightPanelBenchmarkingProps {
   benchmarkCompetitors: { id: string; params: GenerationParams }[];
   setBenchmarkCompetitors: React.Dispatch<
@@ -41,6 +64,7 @@ export interface RightPanelBenchmarkingProps {
   allTopP: number;
   setAllTopP: React.Dispatch<React.SetStateAction<number>>;
   safetySettings: GenerationParams["safetySettings"];
+  activeParams?: GenerationParams;
   setIsBenchmarking: React.Dispatch<React.SetStateAction<boolean>>;
 }
 
@@ -57,6 +81,7 @@ export const RightPanelBenchmarking: React.FC<RightPanelBenchmarkingProps> = mem
     allTopP,
     setAllTopP,
     safetySettings,
+    activeParams,
     setIsBenchmarking,
   }) => {
     return (
@@ -254,7 +279,7 @@ export const RightPanelBenchmarking: React.FC<RightPanelBenchmarkingProps> = mem
                   ...prev,
                   {
                     id: crypto.randomUUID(),
-                    params: DEFAULT_GENERATION_PARAMS,
+                    params: buildNewBenchmarkCompetitorParams(activeParams, safetySettings),
                   },
                 ]);
               }}

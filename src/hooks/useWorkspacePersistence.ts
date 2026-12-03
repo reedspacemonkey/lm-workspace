@@ -7,11 +7,14 @@ import { useEffect, useCallback, useRef } from "react";
 import { toast } from "sonner";
 import type { Message, GenerationParams } from "../services/geminiService";
 import * as db from "../lib/db";
+import { migrateAllLegacyGitRepos } from "../lib/gitEngine";
+import { getWasmShell } from "../lib/webcontainer";
 import { vectorIndex } from "../lib/vectorRAG";
 import { useCollabPresence } from "../lib/collabSync";
 import {
   DEFAULT_GENERATION_PARAMS,
   applyModelSpecificParams,
+  getModelDisplayName,
 } from "../constants/models";
 import { normalizeGenerationParams, type AppSettings } from "../constants/settings";
 import { PRESET_PROFILES } from "../constants/presets";
@@ -60,6 +63,7 @@ export interface UseWorkspacePersistenceParams {
     >
   >;
   setIsEditingTitle: React.Dispatch<React.SetStateAction<boolean>>;
+  onSessionReset?: () => void;
 }
 
 export function useWorkspacePersistence(p: UseWorkspacePersistenceParams) {
@@ -97,6 +101,7 @@ export function useWorkspacePersistence(p: UseWorkspacePersistenceParams) {
     benchmarkResults,
     setBenchmarkResults,
     setIsEditingTitle,
+    onSessionReset,
   } = p;
 
   const sessionsRef = useRef(sessions);
@@ -104,16 +109,36 @@ export function useWorkspacePersistence(p: UseWorkspacePersistenceParams) {
 
   const loadSession = useCallback(
     (session: db.ChatSession) => {
+      onSessionReset?.();
       isNearBottomRef.current = true;
       setCurrentSessionId(session.id);
       setIsEditingTitle(false);
+      // Preserve historical msg.modelMetadata on existing messages untouched
       setMessages(session.messages);
       setDraftContent(session.draftContent || "");
-      setParams(normalizeGenerationParams(session.params));
+      const rawModel =
+        typeof session.params?.model === "string" ? session.params.model.trim() : "";
+      const normalizedParams = normalizeGenerationParams(session.params);
+      setParams(normalizedParams);
+      if (rawModel && rawModel !== normalizedParams.model) {
+        toast.info(
+          `Model "${rawModel}" is unavailable; switched active session to ${getModelDisplayName(
+            normalizedParams.model
+          )}.`,
+          { id: `model-fallback-${session.id}` }
+        );
+      }
       setIsAgenticMode(!!session.isAgentic);
       if (session.isBenchmarkRun) {
         setIsBenchmarking(true);
-        if (session.benchmarkCompetitors) setBenchmarkCompetitors(session.benchmarkCompetitors);
+        if (session.benchmarkCompetitors) {
+          setBenchmarkCompetitors(
+            session.benchmarkCompetitors.map((comp) => ({
+              ...comp,
+              params: normalizeGenerationParams(comp.params),
+            }))
+          );
+        }
         if (session.benchmarkResults) setBenchmarkResults(session.benchmarkResults);
       } else {
         setIsBenchmarking(false);
@@ -131,6 +156,7 @@ export function useWorkspacePersistence(p: UseWorkspacePersistenceParams) {
       setIsBenchmarking,
       setBenchmarkCompetitors,
       setBenchmarkResults,
+      onSessionReset,
     ]
   );
 
@@ -153,6 +179,8 @@ export function useWorkspacePersistence(p: UseWorkspacePersistenceParams) {
       setProjects(await db.getProjects());
       setKnowledge(await db.getKnowledge());
       db.ensurePersistentStorage().catch(() => {});
+      getWasmShell().ensureHydrated().catch(() => {});
+      migrateAllLegacyGitRepos().catch(() => {});
     };
     initDB();
   }, [loadSession, setProfiles, setSessions, setFolders, setProjects, setKnowledge]);
@@ -244,12 +272,15 @@ export function useWorkspacePersistence(p: UseWorkspacePersistenceParams) {
   }, [sessions, isGenerating, p.appSettings.embeddingEngine]);
 
   const createNewSession = useCallback(() => {
+    onSessionReset?.();
     isNearBottomRef.current = true;
     setCurrentSessionId(null);
     activeSessionIdRef.current = null;
     setMessages([]);
     setDraftContent("");
     setBenchmarkResults({});
+    setIsAgenticMode(false);
+    setIsBenchmarking(false);
 
     if (activeProjectId) {
       const activeProj = projects.find((p) => p.id === activeProjectId);
@@ -286,11 +317,14 @@ export function useWorkspacePersistence(p: UseWorkspacePersistenceParams) {
     setMessages,
     setDraftContent,
     setBenchmarkResults,
+    setIsAgenticMode,
+    setIsBenchmarking,
     activeProjectId,
     projects,
     setParams,
     appSettings.defaultNewChatProfileId,
     profiles,
+    onSessionReset,
   ]);
 
   const toggleAgenticMode = useCallback(

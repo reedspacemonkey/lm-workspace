@@ -215,7 +215,45 @@ export const callMcpSSE = async (
   if (!isSafeHttpUrl(url)) {
     throw new Error("SSE MCP URL must use http:// or https://");
   }
-  // Try direct EventSource + POST first, falling back seamlessly to persistent /api/mcp/call proxy
+  const safeHeaders = sanitizeMcpHeaders(headers);
+  let proxyErrMessage: string | null = null;
+
+  // Prefer server-side /api/mcp/call gateway first (matching connect/discover) so CORS and custom auth headers work reliably
+  try {
+    const proxyRes = await fetch("/api/mcp/call", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: timeoutSignal(12000),
+      body: JSON.stringify({
+        url,
+        toolName,
+        args: args || {},
+        headers: safeHeaders,
+      }),
+    });
+    if (proxyRes.ok) {
+      const proxyJson = await readBoundedJson(proxyRes, 2 * 1024 * 1024);
+      if (proxyJson?.error) {
+        throw new Error(proxyJson.error.message || String(proxyJson.error));
+      }
+      return proxyJson?.result;
+    }
+    const errText = await readBoundedResponseText(proxyRes, 16 * 1024, "...").catch(() => "");
+    if (errText) {
+      try {
+        const parsed = JSON.parse(errText);
+        proxyErrMessage = parsed?.error ? String(parsed.error) : errText;
+      } catch {
+        proxyErrMessage = errText;
+      }
+    }
+  } catch (proxyErr: any) {
+    if (!proxyErrMessage && proxyErr?.message) {
+      proxyErrMessage = proxyErr.message;
+    }
+  }
+
+  // Fallback to direct browser EventSource + POST
   return new Promise((resolve, reject) => {
     let settled = false;
     let postTimer: ReturnType<typeof setTimeout> | null = null;
@@ -246,7 +284,7 @@ export const callMcpSSE = async (
       if (settled) return;
       settled = true;
       cleanup();
-      reject(new Error("SSE MCP tool call timed out after 10s"));
+      reject(new Error(proxyErrMessage || "SSE MCP tool call timed out after 10s"));
     }, 10000);
 
     if (eventSource) {
@@ -280,7 +318,7 @@ export const callMcpSSE = async (
       });
 
       eventSource.onerror = () => {
-        // Ignore transient EventSource errors while falling back to /api/mcp/call
+        // Ignore transient EventSource errors until timeout or direct POST settles
       };
     }
 
@@ -296,7 +334,6 @@ export const callMcpSSE = async (
             arguments: args || {},
           },
         };
-        const safeHeaders = sanitizeMcpHeaders(headers);
         const postRes = await fetch(postUrl, {
           method: "POST",
           headers: { "Content-Type": "application/json", ...safeHeaders },
@@ -324,42 +361,9 @@ export const callMcpSSE = async (
         }
       } catch (postErr: any) {
         if (settled || abortController.signal.aborted) return;
-        let proxyErrMessage: string | null = null;
-        try {
-          const safeHeaders = sanitizeMcpHeaders(headers);
-          const proxyRes = await fetch("/api/mcp/call", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ url: postUrl, toolName, args, headers: safeHeaders }),
-            signal: abortController.signal,
-          });
-          if (proxyRes.ok && !settled) {
-            const proxyJson = await readBoundedJson(proxyRes, 2 * 1024 * 1024);
-            settled = true;
-            cleanup();
-            resolve(proxyJson.result);
-            return;
-          }
-          if (!proxyRes.ok) {
-            const errText = await readBoundedResponseText(proxyRes, 16 * 1024, "...").catch(() => "");
-            if (errText) {
-              try {
-                const parsed = JSON.parse(errText);
-                proxyErrMessage = parsed?.error ? String(parsed.error) : errText;
-              } catch {
-                proxyErrMessage = errText;
-              }
-            }
-          } else {
-            await proxyRes.body?.cancel?.().catch(() => {});
-          }
-        } catch {}
-
-        if (!settled) {
-          settled = true;
-          cleanup();
-          reject(new Error(proxyErrMessage || `Failed to POST MCP message: ${postErr.message}`));
-        }
+        settled = true;
+        cleanup();
+        reject(new Error(proxyErrMessage || `Failed to POST MCP message: ${postErr?.message || "Unknown error"}`));
       }
     }, 300);
   });

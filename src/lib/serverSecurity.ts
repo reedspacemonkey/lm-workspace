@@ -145,6 +145,24 @@ export function resolveThinkingLevelName(
   return undefined;
 }
 
+export function resolveThinkingMaxOutputTokens(
+  maxOutputTokens?: number,
+  thinkingLevelName?: "HIGH" | "MEDIUM" | "LOW" | "MINIMAL"
+): number | undefined {
+  if (
+    typeof maxOutputTokens !== "number" ||
+    !Number.isFinite(maxOutputTokens) ||
+    maxOutputTokens <= 0
+  ) {
+    return undefined;
+  }
+  if (!thinkingLevelName) {
+    return maxOutputTokens;
+  }
+  const minHeadroom = thinkingLevelName === "HIGH" ? 2048 : 1024;
+  return Math.max(maxOutputTokens, minHeadroom);
+}
+
 export function isSafeHttpUrl(rawUrl: string): boolean {
   if (!rawUrl || typeof rawUrl !== "string") return false;
   try {

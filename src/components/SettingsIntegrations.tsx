@@ -730,10 +730,6 @@ export function SettingsIntegrationsSection({
                 checked={!!params.enableHtmlWidget}
                 onCheckedChange={(v) => {
                   handleParamChange("enableHtmlWidget", v);
-                  setAppSettings({
-                    ...appSettings,
-                    enableHtmlWidget: v,
-                  });
                 }}
               />
             </div>

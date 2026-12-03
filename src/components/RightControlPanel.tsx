@@ -3,18 +3,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { lazy, memo, Suspense, useCallback, useEffect, useMemo } from "react";
+import React, { lazy, memo, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { motion } from "motion/react";
 import {
   Bookmark,
   Bot,
   Brain,
+  Check,
   Cpu,
   ExternalLink,
   Globe,
   Info,
   LineChart,
   MessageSquare,
+  MoreHorizontal,
   PanelRightClose,
   Plus,
   Save,
@@ -54,6 +56,14 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import {
   Tooltip,
   TooltipContent,
@@ -160,6 +170,10 @@ export interface RightControlPanelProps {
   setRightSidebarTab: React.Dispatch<
     React.SetStateAction<"session" | "doc" | "lab">
   >;
+  showArtifactsTab: boolean;
+  showLabTab: boolean;
+  onOpenWorkstation: (tab: "doc" | "lab") => void;
+  onLabServerReady?: (url: string) => void;
   sessionSubTab: "params" | "presets" | "outline";
   setSessionSubTab: React.Dispatch<
     React.SetStateAction<"params" | "presets" | "outline">
@@ -247,6 +261,10 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
   setIsBenchmarking,
   rightSidebarTab,
   setRightSidebarTab,
+  showArtifactsTab,
+  showLabTab,
+  onOpenWorkstation,
+  onLabServerReady,
   sessionSubTab,
   setSessionSubTab,
   labSubTab,
@@ -309,6 +327,76 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
   removeStopSequence,
 }) => {
   const draftFocusTimerRef = React.useRef<number | null>(null);
+  const [hasOpenedDocTab, setHasOpenedDocTab] = useState(
+    () =>
+      showArtifactsTab &&
+      rightSidebarOpen &&
+      !isBenchmarking &&
+      rightSidebarTab === "doc"
+  );
+  const [hasOpenedLabTab, setHasOpenedLabTab] = useState(
+    () =>
+      showLabTab &&
+      rightSidebarOpen &&
+      !isBenchmarking &&
+      rightSidebarTab === "lab"
+  );
+  const [hasOpenedLabBrowser, setHasOpenedLabBrowser] = useState(
+    () =>
+      showLabTab &&
+      rightSidebarOpen &&
+      !isBenchmarking &&
+      rightSidebarTab === "lab" &&
+      labSubTab === "browser"
+  );
+  const [pendingBrowserRequest, setPendingBrowserRequest] = useState<{
+    url: string;
+    nonce: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!showArtifactsTab) {
+      setHasOpenedDocTab(false);
+    }
+  }, [showArtifactsTab]);
+
+  useEffect(() => {
+    if (!showLabTab) {
+      setHasOpenedLabTab(false);
+      setHasOpenedLabBrowser(false);
+    }
+  }, [showLabTab]);
+
+  useEffect(() => {
+    if (!rightSidebarOpen || isBenchmarking) return;
+    if (rightSidebarTab === "doc" && showArtifactsTab) {
+      setHasOpenedDocTab(true);
+    } else if (rightSidebarTab === "lab" && showLabTab) {
+      setHasOpenedLabTab(true);
+      if (labSubTab === "browser") {
+        setHasOpenedLabBrowser(true);
+      }
+    }
+  }, [
+    rightSidebarOpen,
+    isBenchmarking,
+    rightSidebarTab,
+    labSubTab,
+    showArtifactsTab,
+    showLabTab,
+  ]);
+
+  const handleOpenLabPreview = useCallback(
+    (previewUrl: string) => {
+      if (!previewUrl) return;
+      setHasOpenedLabTab(true);
+      setHasOpenedLabBrowser(true);
+      setRightSidebarTab("lab");
+      setLabSubTab("browser");
+      setPendingBrowserRequest({ url: previewUrl, nonce: Date.now() });
+    },
+    [setRightSidebarTab, setLabSubTab]
+  );
 
   useEffect(() => {
     return () => {
@@ -439,81 +527,147 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
                   <span className="truncate">Benchmarking</span>
                 </h2>
               ) : (
-                <div className="grid grid-cols-3 bg-muted/80 p-0.5 rounded-lg flex-1 min-w-0 ml-2">
-                  <Tooltip>
-                    <TooltipTrigger
-                      render={
-                        <button
-                          type="button"
-                          onClick={() => setRightSidebarTab("session")}
-                          className={cn(
-                            "flex items-center justify-center rounded-md transition-all h-7 cursor-pointer focus:outline-none",
-                            rightSidebarTab === "session"
-                              ? "bg-background text-foreground shadow-xs font-semibold"
-                              : "hover:text-foreground text-muted-foreground/85 hover:bg-background/20"
-                          )}
-                        >
-                          <Sliders className="w-3.5 h-3.5 mr-1 shrink-0" />
-                          <span className="text-[11px] tracking-tight whitespace-nowrap">
-                            Session
-                          </span>
-                        </button>
-                      }
-                    />
-                    <TooltipContent side="bottom" sideOffset={8}>
-                      Parameters &amp; Chat Outline
-                    </TooltipContent>
-                  </Tooltip>
+                <div className="flex items-center gap-1.5 flex-1 min-w-0">
+                  {!showArtifactsTab && !showLabTab ? (
+                    <div className="flex items-center gap-1.5 min-w-0 flex-1 ml-1">
+                      <Sliders className="w-3.5 h-3.5 text-primary shrink-0" />
+                      <span className="font-semibold text-sm tracking-tight truncate">
+                        Session
+                      </span>
+                    </div>
+                  ) : (
+                    <div
+                      className={cn(
+                        "grid bg-muted/80 p-0.5 rounded-lg flex-1 min-w-0 ml-1",
+                        showArtifactsTab && showLabTab ? "grid-cols-3" : "grid-cols-2"
+                      )}
+                    >
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <button
+                              type="button"
+                              onClick={() => setRightSidebarTab("session")}
+                              className={cn(
+                                "flex items-center justify-center rounded-md transition-all h-7 cursor-pointer focus:outline-none",
+                                rightSidebarTab === "session"
+                                  ? "bg-background text-foreground shadow-xs font-semibold"
+                                  : "hover:text-foreground text-muted-foreground/85 hover:bg-background/20"
+                              )}
+                            >
+                              <Sliders className="w-3.5 h-3.5 mr-1 shrink-0" />
+                              <span className="text-[11px] tracking-tight whitespace-nowrap">
+                                Session
+                              </span>
+                            </button>
+                          }
+                        />
+                        <TooltipContent side="bottom" sideOffset={8}>
+                          Parameters &amp; Chat Outline
+                        </TooltipContent>
+                      </Tooltip>
 
-                  <Tooltip>
-                    <TooltipTrigger
-                      render={
-                        <button
-                          type="button"
-                          onClick={() => setRightSidebarTab("doc")}
-                          className={cn(
-                            "flex items-center justify-center rounded-md transition-all h-7 cursor-pointer focus:outline-none",
-                            rightSidebarTab === "doc"
-                              ? "bg-background text-foreground shadow-xs font-semibold"
-                              : "hover:text-foreground text-muted-foreground/85 hover:bg-background/20"
-                          )}
-                        >
-                          <BespokeDocumentIcon className="w-3.5 h-3.5 mr-1 shrink-0" />
-                          <span className="text-[11px] tracking-tight whitespace-nowrap">
-                            Artifacts
-                          </span>
-                        </button>
-                      }
-                    />
-                    <TooltipContent side="bottom" sideOffset={8}>
-                      Chat Artifacts, Canvas &amp; LaTeX
-                    </TooltipContent>
-                  </Tooltip>
+                      {showArtifactsTab && (
+                        <Tooltip>
+                          <TooltipTrigger
+                            render={
+                              <button
+                                type="button"
+                                onClick={() => setRightSidebarTab("doc")}
+                                className={cn(
+                                  "flex items-center justify-center rounded-md transition-all h-7 cursor-pointer focus:outline-none",
+                                  rightSidebarTab === "doc"
+                                    ? "bg-background text-foreground shadow-xs font-semibold"
+                                    : "hover:text-foreground text-muted-foreground/85 hover:bg-background/20"
+                                )}
+                              >
+                                <BespokeDocumentIcon className="w-3.5 h-3.5 mr-1 shrink-0" />
+                                <span className="text-[11px] tracking-tight whitespace-nowrap">
+                                  Artifacts
+                                </span>
+                              </button>
+                            }
+                          />
+                          <TooltipContent side="bottom" sideOffset={8}>
+                            Chat Artifacts, Canvas &amp; LaTeX
+                          </TooltipContent>
+                        </Tooltip>
+                      )}
 
-                  <Tooltip>
-                    <TooltipTrigger
+                      {showLabTab && (
+                        <Tooltip>
+                          <TooltipTrigger
+                            render={
+                              <button
+                                type="button"
+                                onClick={() => setRightSidebarTab("lab")}
+                                className={cn(
+                                  "flex items-center justify-center rounded-md transition-all h-7 cursor-pointer focus:outline-none",
+                                  rightSidebarTab === "lab"
+                                    ? "bg-background text-foreground shadow-xs font-semibold"
+                                    : "hover:text-foreground text-muted-foreground/85 hover:bg-background/20"
+                                )}
+                              >
+                                <SandboxWorkspaceIcon className="w-3.5 h-3.5 mr-1 shrink-0" />
+                                <span className="text-[11px] tracking-tight whitespace-nowrap">
+                                  Lab
+                                </span>
+                              </button>
+                            }
+                          />
+                          <TooltipContent side="bottom" sideOffset={8}>
+                            Sandbox &amp; Web Browser
+                          </TooltipContent>
+                        </Tooltip>
+                      )}
+                    </div>
+                  )}
+
+                  <DropdownMenu>
+                    <DropdownMenuTrigger
                       render={
                         <button
                           type="button"
-                          onClick={() => setRightSidebarTab("lab")}
-                          className={cn(
-                            "flex items-center justify-center rounded-md transition-all h-7 cursor-pointer focus:outline-none",
-                            rightSidebarTab === "lab"
-                              ? "bg-background text-foreground shadow-xs font-semibold"
-                              : "hover:text-foreground text-muted-foreground/85 hover:bg-background/20"
-                          )}
+                          aria-label="Workstations menu"
+                          title="Workstations"
+                          className="h-7 w-7 shrink-0 inline-flex items-center justify-center rounded-md text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors cursor-pointer"
                         >
-                          <SandboxWorkspaceIcon className="w-3.5 h-3.5 mr-1 shrink-0" />
-                          <span className="text-[11px] tracking-tight whitespace-nowrap">
-                            Lab
-                          </span>
+                          <MoreHorizontal className="w-4 h-4" />
                         </button>
                       }
                     />
-                    <TooltipContent side="bottom" sideOffset={8}>
-                      Sandbox &amp; Web Browser
-                    </TooltipContent>
-                  </Tooltip>
+                    <DropdownMenuContent align="end" className="w-48">
+                      <DropdownMenuGroup>
+                        <DropdownMenuLabel className="text-[11px] font-medium text-muted-foreground">
+                          Workstations
+                        </DropdownMenuLabel>
+                        <DropdownMenuItem
+                          onClick={() => onOpenWorkstation("doc")}
+                          className="text-xs cursor-pointer justify-between"
+                        >
+                          <span className="flex items-center gap-2">
+                            <BespokeDocumentIcon className="w-3.5 h-3.5 text-primary" />
+                            <span>Open Artifacts</span>
+                          </span>
+                          {showArtifactsTab && rightSidebarTab === "doc" && (
+                            <Check className="w-3.5 h-3.5 text-primary" />
+                          )}
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          onClick={() => onOpenWorkstation("lab")}
+                          className="text-xs cursor-pointer justify-between"
+                        >
+                          <span className="flex items-center gap-2">
+                            <SandboxWorkspaceIcon className="w-3.5 h-3.5 text-primary" />
+                            <span>Open Lab</span>
+                          </span>
+                          {showLabTab && rightSidebarTab === "lab" && (
+                            <Check className="w-3.5 h-3.5 text-primary" />
+                          )}
+                        </DropdownMenuItem>
+                      </DropdownMenuGroup>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
                 </div>
               )}
             </div>
@@ -521,7 +675,7 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
 
           <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
             <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
-              {isBenchmarking ? (
+              {isBenchmarking && (
                 <div className="flex-1 min-h-0 overflow-y-auto p-6 scrollbar-custom">
                   <Suspense
                     fallback={
@@ -540,12 +694,23 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
                       allTopP={allTopP}
                       setAllTopP={setAllTopP}
                       safetySettings={params.safetySettings}
+                      activeParams={params}
                       setIsBenchmarking={setIsBenchmarking}
                     />
                   </Suspense>
                 </div>
-              ) : rightSidebarTab === "doc" ? (
-                <div className="h-full flex flex-col p-2 min-h-0">
+              )}
+
+              {showArtifactsTab && hasOpenedDocTab && (
+                <div
+                  className={cn(
+                    "h-full flex-1 flex-col p-2 min-h-0",
+                    !isBenchmarking && rightSidebarTab === "doc"
+                      ? "flex"
+                      : "hidden"
+                  )}
+                  aria-hidden={isBenchmarking || rightSidebarTab !== "doc"}
+                >
                   <Suspense
                     fallback={
                       <LazyPanelFallback label="Loading Chat Artifacts..." />
@@ -574,63 +739,102 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
                     />
                   </Suspense>
                 </div>
-              ) : rightSidebarTab === "lab" ? (
-                <div className="flex flex-col h-full min-h-0">
-                  <div className="grid grid-cols-2 bg-muted/60 p-0.5 rounded-lg mb-3 shrink-0 mx-2">
-                    <button
-                      type="button"
-                      onClick={() => setLabSubTab("sandbox")}
-                      className={cn(
-                        "flex items-center justify-center rounded-md py-1 text-xs transition-all cursor-pointer font-medium focus:outline-none",
-                        labSubTab === "sandbox"
-                          ? "bg-background text-foreground shadow-xs font-semibold"
-                          : "hover:text-foreground text-muted-foreground hover:bg-background/10"
-                      )}
-                    >
-                      <Terminal className="w-3.5 h-3.5 mr-1.5 text-primary" />
-                      Sandbox
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setLabSubTab("browser")}
-                      className={cn(
-                        "flex items-center justify-center rounded-md py-1 text-xs transition-all cursor-pointer font-medium focus:outline-none",
-                        labSubTab === "browser"
-                          ? "bg-background text-foreground shadow-xs font-semibold"
-                          : "hover:text-foreground text-muted-foreground hover:bg-background/10"
-                      )}
-                    >
-                      <Globe className="w-3.5 h-3.5 mr-1.5 text-primary" />
-                      Web Browser
-                    </button>
+              )}
+
+              {showLabTab && hasOpenedLabTab && (
+                <div
+                  className={cn(
+                    "flex-col h-full flex-1 min-h-0",
+                    !isBenchmarking && rightSidebarTab === "lab"
+                      ? "flex"
+                      : "hidden"
+                  )}
+                  aria-hidden={isBenchmarking || rightSidebarTab !== "lab"}
+                >
+                  <div className="pt-2 px-2 mb-3 shrink-0">
+                    <div className="grid grid-cols-2 bg-muted/60 p-0.5 rounded-lg">
+                      <button
+                        type="button"
+                        onClick={() => setLabSubTab("sandbox")}
+                        className={cn(
+                          "flex items-center justify-center rounded-md py-1 text-xs transition-all cursor-pointer font-medium focus:outline-none",
+                          labSubTab === "sandbox"
+                            ? "bg-background text-foreground shadow-xs font-semibold"
+                            : "hover:text-foreground text-muted-foreground hover:bg-background/10"
+                        )}
+                      >
+                        <Terminal className="w-3.5 h-3.5 mr-1.5 text-primary" />
+                        Sandbox
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setLabSubTab("browser")}
+                        className={cn(
+                          "flex items-center justify-center rounded-md py-1 text-xs transition-all cursor-pointer font-medium focus:outline-none",
+                          labSubTab === "browser"
+                            ? "bg-background text-foreground shadow-xs font-semibold"
+                            : "hover:text-foreground text-muted-foreground hover:bg-background/10"
+                        )}
+                      >
+                        <Globe className="w-3.5 h-3.5 mr-1.5 text-primary" />
+                        Web Browser
+                      </button>
+                    </div>
                   </div>
 
-                  {labSubTab === "sandbox" ? (
-                    <div className="h-full min-h-0 flex flex-col p-1 overflow-hidden flex-1">
-                      <Suspense
-                        fallback={
-                          <LazyPanelFallback label="Loading Sandbox..." />
+                  <div
+                    className={cn(
+                      "h-full min-h-0 flex-col p-1 overflow-hidden flex-1",
+                      labSubTab === "sandbox" ? "flex" : "hidden"
+                    )}
+                    aria-hidden={
+                      isBenchmarking ||
+                      rightSidebarTab !== "lab" ||
+                      labSubTab !== "sandbox"
+                    }
+                  >
+                    <Suspense
+                      fallback={<LazyPanelFallback label="Loading Sandbox..." />}
+                    >
+                      <WebContainerPanel
+                        isVisible={
+                          rightSidebarOpen &&
+                          !isBenchmarking &&
+                          rightSidebarTab === "lab" &&
+                          labSubTab === "sandbox"
                         }
-                      >
-                        <WebContainerPanel
-                          onSendToChat={(text) => {
-                            setInput(text);
-                            textareaRef.current?.focus();
-                            toast.success(
-                              "Diagnostic logs inserted into chat prompt"
-                            );
-                          }}
-                        />
-                      </Suspense>
-                    </div>
-                  ) : (
-                    <div className="h-full flex flex-col p-1 flex-1 min-h-0 overflow-y-auto scrollbar-custom">
+                        onOpenPreview={handleOpenLabPreview}
+                        onServerReady={onLabServerReady}
+                        onSendToChat={(text) => {
+                          setInput(text);
+                          textareaRef.current?.focus();
+                          toast.success(
+                            "Diagnostic logs inserted into chat prompt"
+                          );
+                        }}
+                      />
+                    </Suspense>
+                  </div>
+
+                  {hasOpenedLabBrowser && (
+                    <div
+                      className={cn(
+                        "h-full flex-col p-1 flex-1 min-h-0 overflow-y-auto scrollbar-custom",
+                        labSubTab === "browser" ? "flex" : "hidden"
+                      )}
+                      aria-hidden={
+                        isBenchmarking ||
+                        rightSidebarTab !== "lab" ||
+                        labSubTab !== "browser"
+                      }
+                    >
                       <Suspense
                         fallback={
                           <LazyPanelFallback label="Loading Web Browser..." />
                         }
                       >
                         <WebBrowserPanel
+                          pendingNavigation={pendingBrowserRequest}
                           onImportContent={handleImportWebPageContent}
                           onInsertToPrompt={(text) =>
                             setInput((p) => (p ? p + "\n" + text : text))
@@ -640,9 +844,19 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
                     </div>
                   )}
                 </div>
-              ) : (
-                <div className="flex flex-col h-full min-h-0 font-sans">
-                  <div className="grid grid-cols-3 bg-muted/65 p-0.5 rounded-lg mb-4 shrink-0 mx-4">
+              )}
+
+              <div
+                className={cn(
+                  "flex-col h-full flex-1 min-h-0 font-sans",
+                  !isBenchmarking && rightSidebarTab === "session"
+                    ? "flex"
+                    : "hidden"
+                )}
+                aria-hidden={isBenchmarking || rightSidebarTab !== "session"}
+              >
+                <div className="pt-2 px-4 mb-4 shrink-0">
+                  <div className="grid grid-cols-3 bg-muted/65 p-0.5 rounded-lg">
                     <button
                       type="button"
                       onClick={() => setSessionSubTab("params")}
@@ -687,6 +901,7 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
                       <span className="truncate">Outline</span>
                     </button>
                   </div>
+                </div>
 
                   {sessionSubTab === "outline" ? (
                     <Suspense fallback={<LazyPanelFallback label="Loading Outline..." />}>
@@ -1993,7 +2208,6 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
                     </div>
                   )}
                 </div>
-              )}
             </div>
           </div>
         </div>

@@ -128,6 +128,17 @@ export function getModelById(modelId?: string | null): ModelDescriptor | undefin
   return MODEL_BY_ID.get(modelId);
 }
 
+export function isConfiguredModelId(modelId?: string | null): boolean {
+  if (!modelId) return false;
+  const trimmed = modelId.trim();
+  if (!trimmed) return false;
+  return (
+    Boolean(getModelById(trimmed)) ||
+    Object.prototype.hasOwnProperty.call(RESOLVED_MODEL_DISPLAY_NAMES, trimmed) ||
+    trimmed === "llamacpp-local"
+  );
+}
+
 export function getModelDisplayName(modelId?: string | null, fallback = "Unknown Model"): string {
   if (!modelId) return fallback;
   return MODEL_BY_ID.get(modelId)?.name || RESOLVED_MODEL_DISPLAY_NAMES[modelId] || modelId || fallback;

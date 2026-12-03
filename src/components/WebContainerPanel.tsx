@@ -39,6 +39,7 @@ import {
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuTrigger,
   DropdownMenuSeparator,
@@ -49,6 +50,8 @@ import {
   getWasmShell,
   getWebContainer,
   isWebContainerSupported,
+  setWebContainerFallback,
+  isWebContainerFallbackActive,
   listVirtualFiles,
   readVirtualFile,
   writeVirtualFile,
@@ -89,11 +92,17 @@ const COMMON_PRESET_COMMANDS = [
 export const WebContainerPanel = ({
   code,
   language,
+  isVisible = true,
+  onOpenPreview,
+  onServerReady,
   onSwitchToPython,
   onSendToChat,
 }: {
   code?: string;
   language?: string;
+  isVisible?: boolean;
+  onOpenPreview?: (url: string) => void;
+  onServerReady?: (url: string) => void;
   onSwitchToPython?: () => void;
   onSendToChat?: (text: string) => void;
 }) => {
@@ -103,7 +112,11 @@ export const WebContainerPanel = ({
   const [error, setError] = useState<string | null>(null);
   const [isVirtualMode, setIsVirtualMode] = useState(false);
   const [serverUrl, setServerUrl] = useState<string | null>(null);
-  const [viewMode, setViewMode] = useState<'terminal' | 'browser' | 'files'>('terminal');
+  const [viewMode, setViewMode] = useState<'terminal' | 'files'>('terminal');
+  const onOpenPreviewRef = useRef(onOpenPreview);
+  onOpenPreviewRef.current = onOpenPreview;
+  const onServerReadyRef = useRef(onServerReady);
+  onServerReadyRef.current = onServerReady;
 
   // Virtual Filesystem Explorer State
   const [virtualFiles, setVirtualFiles] = useState<{ name: string; isDirectory: boolean; isFile: boolean }[]>([]);
@@ -283,14 +296,32 @@ export const WebContainerPanel = ({
 
       terminal.loadAddon(fitAddon);
       terminal.open(containerEl);
-      requestAnimationFrame(() => fitAddon.fit());
 
-      const resizeObserver = new ResizeObserver(() => {
+      const safeFitAndRefresh = () => {
+        if (containerEl.clientWidth < 20 || containerEl.clientHeight < 20) {
+          return false;
+        }
         try {
           fitAddon.fit();
+          if (terminal.rows > 0) {
+            terminal.refresh(0, terminal.rows - 1);
+          }
+          return true;
         } catch {
-          // ignore unmounted container resize
+          return false;
         }
+      };
+
+      requestAnimationFrame(() => {
+        safeFitAndRefresh();
+      });
+
+      const resizeObserver = new ResizeObserver((entries) => {
+        const rect = entries[0]?.contentRect;
+        if (rect && (rect.width < 20 || rect.height < 20)) return;
+        requestAnimationFrame(() => {
+          safeFitAndRefresh();
+        });
       });
       resizeObserver.observe(containerEl);
 
@@ -599,7 +630,15 @@ export const WebContainerPanel = ({
     });
   };
 
-  // Boot WebContainer on mount
+  const handleSwitchToWasmsh = useCallback(() => {
+    setWebContainerFallback(true);
+    webcontainerRef.current = null;
+    setIsVirtualMode(true);
+    setBooting(false);
+    setIsReady(true);
+  }, []);
+
+  // Boot WebContainer on mount with bounded timeout fallback to wasmsh
   useEffect(() => {
     let mounted = true;
 
@@ -614,25 +653,42 @@ export const WebContainerPanel = ({
       }
 
       try {
-        const webcontainer = await getWebContainer();
+        const webcontainer = await getWebContainer(3500);
+        if (!mounted || isWebContainerFallbackActive()) return;
         webcontainerRef.current = webcontainer;
 
         webcontainer.on('server-ready', (_port, url) => {
           if (mounted) {
             setServerUrl(url);
+            onServerReadyRef.current?.(url);
+            if (onOpenPreviewRef.current) {
+              onOpenPreviewRef.current(url);
+            } else {
+              window.dispatchEvent(
+                new CustomEvent('workspace-navigate-browser', { detail: { query: url } })
+              );
+            }
             toast.info(`Server ready at ${url}`, {
-              description: 'Switched to live browser preview.',
+              description: 'Opened in Lab Web Browser.',
             });
           }
         });
 
-        if (mounted) {
-          setBooting(false);
-          setIsReady(true);
-        }
+        setIsVirtualMode(false);
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.id === 'tab-shell-1' && t.name === 'wasmsh'
+              ? { ...t, name: 'jsh', command: 'jsh' }
+              : t
+          )
+        );
+        setBooting(false);
+        setIsReady(true);
       } catch (e: any) {
         if (mounted) {
-          setError(e.message || 'Failed to initialize WebContainer');
+          setError(e?.message || 'Failed to initialize WebContainer');
+          setWebContainerFallback(true);
+          webcontainerRef.current = null;
           setIsVirtualMode(true);
           setBooting(false);
           setIsReady(true);
@@ -647,34 +703,57 @@ export const WebContainerPanel = ({
     };
   }, []);
 
-  // When active tab changes or container mounts, initialize or resize terminal
+  // When active tab, visibility, or container mounts, initialize or fit + repaint terminal
   useEffect(() => {
     const tab = tabs.find((t) => t.id === activeTabId);
     if (!tab) return;
 
     const el = containerRefs.current.get(tab.id);
-    if (el) {
-      if (!sessionsRef.current.has(tab.id) && isReady) {
-        initTerminalForTab(tab, el, webcontainerRef.current);
-      } else {
-        const session = sessionsRef.current.get(tab.id);
-        if (session) {
-          if (fitTimerRef.current) clearTimeout(fitTimerRef.current);
-          fitTimerRef.current = setTimeout(() => {
-            fitTimerRef.current = null;
+    if (!el) return;
+
+    if (!sessionsRef.current.has(tab.id) && isReady) {
+      initTerminalForTab(tab, el, webcontainerRef.current);
+      return;
+    }
+
+    if (isVisible && viewMode === 'terminal') {
+      const session = sessionsRef.current.get(tab.id);
+      if (session) {
+        if (fitTimerRef.current) clearTimeout(fitTimerRef.current);
+        const refit = () => {
+          if (el.clientWidth < 20 || el.clientHeight < 20) return;
+          try {
             session.fitAddon.fit();
-          }, 30);
-        }
+            if (session.terminal.rows > 0) {
+              session.terminal.refresh(0, session.terminal.rows - 1);
+            }
+          } catch {
+            // ignore transient layout measurement errors
+          }
+        };
+        requestAnimationFrame(refit);
+        fitTimerRef.current = setTimeout(() => {
+          fitTimerRef.current = null;
+          refit();
+        }, 70);
       }
     }
-  }, [activeTabId, isReady, tabs, initTerminalForTab]);
+  }, [activeTabId, isReady, tabs, viewMode, isVisible, initTerminalForTab]);
 
   // Window resize handler
   useEffect(() => {
     const handleResize = () => {
+      const el = containerRefs.current.get(activeTabId);
       const activeSession = sessionsRef.current.get(activeTabId);
-      if (activeSession) {
-        activeSession.fitAddon.fit();
+      if (activeSession && el && el.clientWidth >= 20 && el.clientHeight >= 20) {
+        try {
+          activeSession.fitAddon.fit();
+          if (activeSession.terminal.rows > 0) {
+            activeSession.terminal.refresh(0, activeSession.terminal.rows - 1);
+          }
+        } catch {
+          // ignore
+        }
       }
     };
 
@@ -900,22 +979,33 @@ Please analyze the root cause of this error, determine why it failed, and provid
     session.terminal.focus();
   };
 
+  const handleOpenLiveServerPreview = () => {
+    if (!serverUrl) return;
+    if (onOpenPreview) {
+      onOpenPreview(serverUrl);
+    } else {
+      window.dispatchEvent(
+        new CustomEvent('workspace-navigate-browser', { detail: { query: serverUrl } })
+      );
+    }
+  };
+
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
 
   return (
-    <div className="flex flex-col h-full bg-zinc-950 text-white rounded-xl overflow-hidden border border-zinc-800 shadow-md">
+    <div className="@container flex flex-col h-full bg-zinc-950 text-white rounded-xl overflow-hidden border border-zinc-800 shadow-md min-w-0">
       {/* Top Header & Tab Bar */}
-      <div className="flex items-center justify-between px-3 py-1.5 border-b border-zinc-800/80 bg-zinc-900/90 select-none">
+      <div className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 border-b border-zinc-800/80 bg-zinc-900/90 select-none min-w-0">
         {/* Left: Tab list with status pills */}
-        <div className="flex items-center gap-1 overflow-x-auto no-scrollbar py-0.5">
-          <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1 overflow-x-auto no-scrollbar py-0.5 min-w-0 flex-1">
+          <div className="flex items-center gap-1 min-w-0">
             {tabs.map((tab) => {
               const isActive = tab.id === activeTabId;
               return (
                 <div
                   key={tab.id}
                   onClick={() => setActiveTabId(tab.id)}
-                  className={`group flex items-center gap-1.5 px-2.5 py-1 text-xs font-mono rounded-md border transition-all cursor-pointer ${
+                  className={`group flex items-center gap-1.5 px-2 py-1 text-xs font-mono rounded-md border transition-all cursor-pointer shrink-0 ${
                     isActive
                       ? 'bg-zinc-800 text-zinc-100 border-zinc-700 shadow-xs'
                       : 'bg-zinc-900/60 text-zinc-400 border-transparent hover:text-zinc-200 hover:bg-zinc-800/50'
@@ -923,7 +1013,7 @@ Please analyze the root cause of this error, determine why it failed, and provid
                 >
                   {/* Status Indicator Dot */}
                   <span
-                    className={`w-1.5 h-1.5 rounded-full ${
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                       tab.status === 'running'
                         ? 'bg-emerald-400 animate-pulse'
                         : tab.status === 'error'
@@ -931,14 +1021,14 @@ Please analyze the root cause of this error, determine why it failed, and provid
                         : 'bg-zinc-500'
                     }`}
                   />
-                  <span className="truncate max-w-[110px]">{tab.name}</span>
+                  <span className="truncate max-w-[92px] @[420px]:max-w-[120px]">{tab.name}</span>
 
                   {tabs.length > 1 && (
                     <button
                       type="button"
                       onClick={(e) => handleCloseTab(tab.id, e)}
                       aria-label={`Close terminal tab ${tab.name}`}
-                      className="opacity-0 group-hover:opacity-100 hover:text-rose-400 p-0.5 rounded transition-opacity"
+                      className="opacity-70 @[420px]:opacity-0 group-hover:opacity-100 hover:text-rose-400 p-0.5 rounded transition-opacity"
                     >
                       <X className="w-3 h-3" />
                     </button>
@@ -954,16 +1044,18 @@ Please analyze the root cause of this error, determine why it failed, and provid
                   <button
                     type="button"
                     aria-label="Open new sandbox tab menu"
-                    className="flex items-center justify-center p-1 text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 rounded-md transition-colors cursor-pointer"
+                    className="flex items-center justify-center p-1 text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 rounded-md transition-colors cursor-pointer shrink-0"
                   >
                     <Plus className="w-3.5 h-3.5" />
                   </button>
                 }
               />
               <DropdownMenuContent align="start" className="w-48 bg-zinc-900 border-zinc-800 text-zinc-200">
-                <DropdownMenuLabel className="text-[11px] font-medium text-zinc-300">
-                  New Sandbox Session
-                </DropdownMenuLabel>
+                <DropdownMenuGroup>
+                  <DropdownMenuLabel className="text-[11px] font-medium text-zinc-300">
+                    New Sandbox Session
+                  </DropdownMenuLabel>
+                </DropdownMenuGroup>
                 <DropdownMenuItem
                   onClick={() => handleAddTab('shell')}
                   className="cursor-pointer text-xs flex items-center gap-2 focus:bg-zinc-800 focus:text-white"
@@ -1006,16 +1098,16 @@ Please analyze the root cause of this error, determine why it failed, and provid
         </div>
 
         {/* Right: Runtime info & Global view switcher */}
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
           <div className="flex bg-zinc-950 p-0.5 rounded-md border border-zinc-800">
             <button
               type="button"
               onClick={() => setViewMode('terminal')}
-              className={`flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded transition-colors ${
-                viewMode === 'terminal' ? 'bg-zinc-800 text-white' : 'text-zinc-500 hover:text-zinc-300'
+              className={`flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
+                viewMode === 'terminal' ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
-              <TermIcon className="w-3 h-3" /> Terminal
+              <TermIcon className="w-3 h-3 shrink-0" /> Terminal
             </button>
             <button
               type="button"
@@ -1023,47 +1115,50 @@ Please analyze the root cause of this error, determine why it failed, and provid
                 setViewMode('files');
                 loadWorkspaceFiles();
               }}
-              className={`flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded transition-colors ${
-                viewMode === 'files' ? 'bg-zinc-800 text-white' : 'text-zinc-500 hover:text-zinc-300'
+              className={`flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
+                viewMode === 'files' ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
-              <Folder className="w-3 h-3 text-amber-400" /> Files
+              <Folder className="w-3 h-3 text-amber-400 shrink-0" /> Files
             </button>
-            {serverUrl && (
-              <button
-                type="button"
-                onClick={() => setViewMode('browser')}
-                className={`flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded transition-colors ${
-                  viewMode === 'browser' ? 'bg-zinc-800 text-white' : 'text-zinc-500 hover:text-zinc-300'
-                }`}
-              >
-                <Globe className="w-3 h-3 text-sky-400" /> Browser
-              </button>
-            )}
           </div>
 
+          {serverUrl && (
+            <button
+              type="button"
+              onClick={handleOpenLiveServerPreview}
+              aria-label="Open server preview in Web Browser tab"
+              className="flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded-md border border-sky-500/30 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20 transition-colors cursor-pointer whitespace-nowrap"
+              title={`Open ${serverUrl} in Web Browser`}
+            >
+              <Globe className="w-3 h-3 text-sky-400 shrink-0" />
+              <span>Open Preview</span>
+            </button>
+          )}
+
           {booting ? (
-            <span className="text-[11px] text-zinc-400 flex items-center gap-1 font-sans">
+            <span className="text-[11px] text-zinc-400 flex items-center gap-1 font-sans whitespace-nowrap">
               <Loader2 className="w-3 h-3 animate-spin text-primary" /> Booting...
             </span>
           ) : isVirtualMode ? (
-            <span className="text-[11px] text-sky-300 bg-sky-500/10 px-2 py-0.5 rounded-md border border-sky-500/20 font-mono">
-              wasmsh + Pyodide
+            <span className="text-[11px] text-sky-300 bg-sky-500/10 px-1.5 py-0.5 rounded-md border border-sky-500/20 font-mono whitespace-nowrap">
+              wasmsh<span className="hidden @[440px]:inline"> + Pyodide</span>
             </span>
           ) : (
-            <span className="text-[11px] text-emerald-400/90 bg-emerald-500/10 px-2 py-0.5 rounded-md border border-emerald-500/20 font-mono">
-              WebContainer Isolated
+            <span className="text-[11px] text-emerald-400/90 bg-emerald-500/10 px-1.5 py-0.5 rounded-md border border-emerald-500/20 font-mono whitespace-nowrap">
+              WebContainer<span className="hidden @[440px]:inline"> Isolated</span>
             </span>
           )}
         </div>
       </div>
 
       {/* Process Control & Hardening Toolbar */}
-      <div className="flex items-center justify-between px-3 py-1 bg-zinc-900/60 border-b border-zinc-800 text-xs shrink-0">
+      <div className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 bg-zinc-900/60 border-b border-zinc-800 text-xs shrink-0 min-w-0">
         {/* Left: Quick preset command chips */}
-        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5">
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5 min-w-0 flex-1">
           <span className="text-[11px] font-medium text-zinc-400 flex items-center gap-1 shrink-0">
-            <CommandIcon className="w-3 h-3" /> Presets:
+            <CommandIcon className="w-3 h-3" />
+            <span className="hidden @[460px]:inline">Presets:</span>
           </span>
           {COMMON_PRESET_COMMANDS.map((p) => (
             <button
@@ -1077,8 +1172,8 @@ Please analyze the root cause of this error, determine why it failed, and provid
           ))}
         </div>
 
-        {/* Right: Action buttons (Interrupt, Clear, Restart, Export) */}
-        <div className="flex items-center gap-1 shrink-0">
+        {/* Right: Action buttons (Interrupt, Clear, Restart, Self-Heal, Export) */}
+        <div className="flex items-center gap-1 shrink-0 ml-auto">
           <TooltipProvider delay={200}>
             {/* SIGINT / Interrupt */}
             <Tooltip>
@@ -1086,11 +1181,13 @@ Please analyze the root cause of this error, determine why it failed, and provid
                 render={
                   <button
                     type="button"
+                    aria-label="Interrupt active process (Ctrl+C)"
                     onClick={handleInterrupt}
-                    className="flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-rose-400 hover:text-rose-300 hover:bg-rose-500/10 rounded transition-colors cursor-pointer"
+                    className="flex items-center gap-1 px-1.5 py-1 text-[11px] font-medium text-rose-400 hover:text-rose-300 hover:bg-rose-500/10 rounded transition-colors cursor-pointer whitespace-nowrap"
                   >
-                    <Square className="w-3 h-3 fill-rose-500/30" />
-                    <span className="hidden sm:inline">Interrupt (Ctrl+C)</span>
+                    <Square className="w-3 h-3 fill-rose-500/30 shrink-0" />
+                    <span className="hidden @[460px]:inline">Interrupt (Ctrl+C)</span>
+                    <span className="inline @[460px]:hidden">Stop</span>
                   </button>
                 }
               />
@@ -1107,7 +1204,7 @@ Please analyze the root cause of this error, determine why it failed, and provid
                     type="button"
                     aria-label="Clear terminal screen"
                     onClick={handleClearTerminal}
-                    className="p-1 text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800 rounded transition-colors cursor-pointer"
+                    className="p-1 text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800 rounded transition-colors cursor-pointer shrink-0"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
@@ -1126,7 +1223,7 @@ Please analyze the root cause of this error, determine why it failed, and provid
                     type="button"
                     aria-label="Restart current terminal session"
                     onClick={handleRestartSession}
-                    className="p-1 text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800 rounded transition-colors cursor-pointer"
+                    className="p-1 text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800 rounded transition-colors cursor-pointer shrink-0"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
                   </button>
@@ -1144,14 +1241,15 @@ Please analyze the root cause of this error, determine why it failed, and provid
                   render={
                     <button
                       type="button"
+                      aria-label="Self-Heal with AI"
                       onClick={handleSelfHeal}
-                      className={`flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded transition-all cursor-pointer ${
+                      className={`flex items-center gap-1 px-1.5 py-1 text-[11px] font-medium rounded transition-all cursor-pointer whitespace-nowrap ${
                         activeTab.status === 'error' || (activeTab.exitCode !== 0 && activeTab.exitCode != null)
                           ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40 hover:bg-amber-500/30'
                           : 'text-zinc-300 hover:text-white hover:bg-zinc-800'
                       }`}
                     >
-                      <Sparkles className="w-3 h-3 text-amber-400" />
+                      <Sparkles className="w-3 h-3 text-amber-400 shrink-0" />
                       <span>Self-Heal</span>
                     </button>
                   }
@@ -1168,11 +1266,12 @@ Please analyze the root cause of this error, determine why it failed, and provid
                 render={
                   <button
                     type="button"
-                    className="flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-zinc-300 hover:text-white hover:bg-zinc-800 rounded transition-colors cursor-pointer"
+                    aria-label="Export terminal logs"
+                    className="flex items-center gap-1 px-1.5 py-1 text-[11px] font-medium text-zinc-300 hover:text-white hover:bg-zinc-800 rounded transition-colors cursor-pointer whitespace-nowrap"
                   >
-                    <Download className="w-3 h-3 text-sky-400" />
-                    <span>Export</span>
-                    <ChevronDown className="w-2.5 h-2.5 text-zinc-500" />
+                    <Download className="w-3 h-3 text-sky-400 shrink-0" />
+                    <span className="hidden @[340px]:inline">Export</span>
+                    <ChevronDown className="w-2.5 h-2.5 text-zinc-500 shrink-0" />
                   </button>
                 }
               />
@@ -1199,11 +1298,12 @@ Please analyze the root cause of this error, determine why it failed, and provid
 
       {/* Cross-Origin Isolated Notice when wasmsh Sandbox is Active */}
       {isVirtualMode && (
-        <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-zinc-900/80 border-b border-zinc-800 text-xs text-zinc-300 font-sans shrink-0">
-          <div className="flex items-center gap-2 min-w-0">
+        <div className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 bg-zinc-900/80 border-b border-zinc-800 text-xs text-zinc-300 font-sans shrink-0 min-w-0">
+          <div className="flex items-center gap-1.5 min-w-0 flex-1">
             <TermIcon className="w-3.5 h-3.5 text-sky-400 shrink-0" />
             <span className="text-[11px] leading-tight truncate">
-              <strong className="text-zinc-100 font-medium">wasmsh POSIX + Pyodide Sandbox</strong> — Click terminal below and type directly.
+              <strong className="text-zinc-100 font-medium">wasmsh + Pyodide Sandbox</strong>
+              <span className="hidden @[380px]:inline"> — Click terminal and type directly.</span>
             </span>
           </div>
           <a
@@ -1220,6 +1320,25 @@ Please analyze the root cause of this error, determine why it failed, and provid
 
       {/* Main Terminal Stage */}
       <div className="relative flex-1 w-full min-h-0 bg-zinc-950 overflow-hidden">
+        {booting && viewMode === 'terminal' && (
+          <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 p-4 text-center bg-zinc-950/95">
+            <Loader2 className="w-5 h-5 animate-spin text-sky-400" />
+            <div className="space-y-1">
+              <p className="text-xs font-medium text-zinc-200">Starting sandbox runtime...</p>
+              <p className="text-[11px] text-zinc-400 max-w-[240px]">
+                Connecting isolated WebContainer or switching to instant wasmsh + Pyodide.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleSwitchToWasmsh}
+              className="px-2.5 py-1 text-[11px] font-medium rounded-md border border-sky-500/30 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20 transition-colors cursor-pointer"
+            >
+              Use Instant wasmsh
+            </button>
+          </div>
+        )}
+
         {/* Render separate container for each tab to preserve state/history */}
         {tabs.map((tab) => (
           <div
@@ -1235,49 +1354,12 @@ Please analyze the root cause of this error, determine why it failed, and provid
           />
         ))}
 
-        {/* Live Browser Preview if WebContainer has an active HTTP server */}
-        {viewMode === 'browser' && serverUrl && (
-          <div className="w-full h-full flex flex-col bg-white">
-            <div className="flex items-center gap-2 px-3 py-1.5 bg-zinc-100 border-b border-zinc-300 text-zinc-900 text-xs font-mono">
-              <Globe className="w-3.5 h-3.5 text-sky-600" />
-              <input
-                type="text"
-                readOnly
-                value={serverUrl}
-                className="flex-1 bg-white px-2 py-1 text-xs border border-zinc-300 rounded font-mono select-all outline-none"
-              />
-              <button
-                type="button"
-                aria-label="Copy live server URL"
-                onClick={async () => {
-                  const ok = await copyToClipboard(serverUrl);
-                  if (ok) {
-                    toast.success("Server URL copied to clipboard!");
-                  } else {
-                    toast.error("Clipboard access denied by browser.");
-                  }
-                }}
-                className="p-1 hover:bg-zinc-200 rounded text-zinc-700"
-                title="Copy Server URL"
-              >
-                <Copy className="w-3.5 h-3.5" />
-              </button>
-            </div>
-            <iframe
-              src={serverUrl}
-              className="w-full flex-1 border-none bg-white"
-              allow="cross-origin-isolated"
-              title="WebContainer Live Server"
-            />
-          </div>
-        )}
-
         {/* Virtual Filesystem Explorer Mode */}
         {viewMode === 'files' && (
-          <div className="w-full h-full flex flex-col bg-zinc-950 text-zinc-100 overflow-hidden font-sans">
+          <div className="w-full h-full flex flex-col bg-zinc-950 text-zinc-100 overflow-hidden font-sans min-w-0">
             {/* Explorer Toolbar / Breadcrumbs */}
-            <div className="flex items-center justify-between px-3 py-2 border-b border-zinc-800 bg-zinc-900/70 text-xs">
-              <div className="flex items-center gap-1.5 overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-2 border-b border-zinc-800 bg-zinc-900/70 text-xs min-w-0">
+              <div className="flex items-center gap-1.5 overflow-hidden min-w-0 flex-1">
                 <Button
                   type="button"
                   variant="ghost"
@@ -1285,16 +1367,16 @@ Please analyze the root cause of this error, determine why it failed, and provid
                   aria-label="Go up one folder"
                   onClick={handleNavigateUp}
                   disabled={currentVirtualDir === '.'}
-                  className="h-6 w-6 p-0 text-zinc-400 hover:text-white disabled:opacity-30"
+                  className="h-6 w-6 p-0 text-zinc-400 hover:text-white disabled:opacity-30 shrink-0"
                   title="Go up one folder"
                 >
                   <ArrowUp className="w-3.5 h-3.5" />
                 </Button>
-                <span className="text-zinc-500 font-mono text-[11px] select-none">root /</span>
-                <span className="font-mono text-zinc-300 font-semibold truncate max-w-[200px]">
+                <span className="text-zinc-500 font-mono text-[11px] select-none shrink-0">root /</span>
+                <span className="font-mono text-zinc-300 font-semibold truncate min-w-0">
                   {currentVirtualDir === '.' ? '' : currentVirtualDir}
                 </span>
-                {isLoadingFiles && <Loader2 className="w-3 h-3 animate-spin text-primary ml-1" />}
+                {isLoadingFiles && <Loader2 className="w-3 h-3 animate-spin text-primary ml-1 shrink-0" />}
               </div>
 
               <div className="flex items-center gap-1.5">
@@ -1323,8 +1405,8 @@ Please analyze the root cause of this error, determine why it failed, and provid
 
             {/* Inline New File Creator */}
             {isCreatingVirtualFile && (
-              <div className="flex items-center gap-2 px-3 py-1.5 bg-zinc-900 border-b border-zinc-800">
-                <span className="text-[11px] font-mono text-zinc-400">Filename:</span>
+              <div className="flex flex-wrap items-center gap-1.5 px-2.5 py-1.5 bg-zinc-900 border-b border-zinc-800">
+                <span className="text-[11px] font-mono text-zinc-400 shrink-0">Filename:</span>
                 <input
                   type="text"
                   value={newVirtualFileName}
@@ -1333,37 +1415,41 @@ Please analyze the root cause of this error, determine why it failed, and provid
                     if (e.key === 'Enter') handleCreateVirtualFile();
                     if (e.key === 'Escape') setIsCreatingVirtualFile(false);
                   }}
-                  placeholder="e.g. script.js, config.json"
+                  placeholder="e.g. script.js"
                   autoFocus
-                  className="flex-1 bg-zinc-950 text-xs font-mono text-zinc-100 px-2 py-1 rounded border border-zinc-700 outline-none focus:border-primary"
+                  className="flex-1 min-w-[120px] bg-zinc-950 text-xs font-mono text-zinc-100 px-2 py-1 rounded border border-zinc-700 outline-none focus:border-primary"
                 />
-                <Button
-                  type="button"
-                  size="sm"
-                  onClick={handleCreateVirtualFile}
-                  disabled={!newVirtualFileName.trim()}
-                  className="h-6 text-[11px] px-2 bg-primary text-primary-foreground"
-                >
-                  Create
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => setIsCreatingVirtualFile(false)}
-                  className="h-6 text-[11px] px-1.5 text-zinc-400"
-                >
-                  Cancel
-                </Button>
+                <div className="flex items-center gap-1 shrink-0">
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={handleCreateVirtualFile}
+                    disabled={!newVirtualFileName.trim()}
+                    className="h-6 text-[11px] px-2 bg-primary text-primary-foreground"
+                  >
+                    Create
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setIsCreatingVirtualFile(false)}
+                    className="h-6 text-[11px] px-1.5 text-zinc-400"
+                  >
+                    Cancel
+                  </Button>
+                </div>
               </div>
             )}
 
             {/* Explorer Body: File List + Preview Drawer */}
-            <div className="flex-1 flex min-h-0 overflow-hidden">
+            <div className="flex-1 flex flex-col @[480px]:flex-row min-h-0 overflow-hidden">
               {/* File List */}
               <div className={cn(
-                "overflow-y-auto scrollbar-custom p-2 transition-all",
-                selectedVirtualFile ? "w-1/2 border-r border-zinc-800" : "w-full"
+                "overflow-y-auto scrollbar-custom p-2 transition-all min-w-0",
+                selectedVirtualFile
+                  ? "h-2/5 @[480px]:h-auto @[480px]:w-1/2 border-b @[480px]:border-b-0 @[480px]:border-r border-zinc-800"
+                  : "w-full flex-1"
               )}>
                 {virtualFiles.length === 0 && !isLoadingFiles ? (
                   <div className="py-12 text-center text-xs text-zinc-500 font-mono">
@@ -1379,13 +1465,13 @@ Please analyze the root cause of this error, determine why it failed, and provid
                           key={entry.name}
                           onClick={() => handleOpenEntry(entry)}
                           className={cn(
-                            "group flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-mono cursor-pointer transition-colors",
+                            "group flex items-center justify-between px-2 py-1.5 rounded-lg text-xs font-mono cursor-pointer transition-colors min-w-0",
                             isSelected
                               ? "bg-primary/15 text-primary border border-primary/20"
                               : "text-zinc-300 hover:bg-zinc-900 hover:text-white"
                           )}
                         >
-                          <div className="flex items-center gap-2 truncate">
+                          <div className="flex items-center gap-2 truncate min-w-0 flex-1">
                             {entry.isDirectory ? (
                               <Folder className="w-4 h-4 text-amber-400 shrink-0" />
                             ) : (
@@ -1394,7 +1480,7 @@ Please analyze the root cause of this error, determine why it failed, and provid
                             <span className="truncate">{entry.name}</span>
                           </div>
 
-                          <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                          <div className="flex items-center gap-1 opacity-75 @[480px]:opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
                             <button
                               type="button"
                               aria-label={`Delete ${entry.name}`}
@@ -1414,9 +1500,9 @@ Please analyze the root cause of this error, determine why it failed, and provid
 
               {/* File Preview Drawer */}
               {selectedVirtualFile && (
-                <div className="w-1/2 flex flex-col bg-zinc-900/30 overflow-hidden">
-                  <div className="flex items-center justify-between px-3 py-1.5 border-b border-zinc-800 bg-zinc-900/90 text-xs">
-                    <div className="flex items-center gap-1.5 truncate">
+                <div className="h-3/5 @[480px]:h-auto @[480px]:w-1/2 flex flex-col bg-zinc-900/30 overflow-hidden min-w-0">
+                  <div className="flex flex-wrap items-center justify-between gap-1 px-2.5 py-1.5 border-b border-zinc-800 bg-zinc-900/90 text-xs min-w-0">
+                    <div className="flex items-center gap-1.5 truncate min-w-0 flex-1">
                       <FileText className="w-3.5 h-3.5 text-sky-400 shrink-0" />
                       <span className="font-mono text-zinc-200 font-semibold truncate text-[11px]">
                         {selectedVirtualFile.name}
@@ -1496,8 +1582,13 @@ Please analyze the root cause of this error, determine why it failed, and provid
           overflow: hidden;
         }
         .terminal-container .xterm {
+          width: 100%;
           height: 100%;
           padding: 6px 8px;
+          box-sizing: border-box;
+        }
+        .terminal-container .xterm-screen {
+          min-height: 100%;
         }
         .terminal-container .xterm-viewport {
           overflow-y: auto !important;

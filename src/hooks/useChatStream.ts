@@ -433,36 +433,81 @@ export function useChatStream(opts: UseChatStreamOptions) {
         }
       > = {};
 
-      await Promise.all(
-        benchmarkCompetitors.map(async (comp) => {
-          results[comp.id] = { content: "", timing: { ttft: 0, total: 0 } };
-          let firstTokenTime = 0;
-          let lastTokens = 0;
-          const modelStartTime = Date.now();
+      let rafId: number | null = null;
+      let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+      const cloneResults = () => {
+        const copy: typeof results = {};
+        for (const [k, v] of Object.entries(results)) {
+          copy[k] = {
+            ...v,
+            timing: v.timing ? { ...v.timing } : undefined,
+          };
+        }
+        return copy;
+      };
+      const cancelScheduledFlush = () => {
+        if (rafId !== null && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        if (fallbackTimer !== null) {
+          clearTimeout(fallbackTimer);
+          fallbackTimer = null;
+        }
+      };
+      const flushResultsNow = () => {
+        cancelScheduledFlush();
+        setBenchmarkResults(cloneResults());
+      };
+      const scheduleResultsFlush = () => {
+        if (rafId !== null || fallbackTimer !== null) return;
+        if (typeof requestAnimationFrame === "function") {
+          rafId = requestAnimationFrame(() => {
+            rafId = null;
+            setBenchmarkResults(cloneResults());
+          });
+        } else {
+          fallbackTimer = setTimeout(() => {
+            fallbackTimer = null;
+            setBenchmarkResults(cloneResults());
+          }, 16);
+        }
+      };
 
-          try {
-            const stream = streamChat(targetMessages, comp.params, abortController.signal);
-            for await (const chunk of stream) {
-              if (abortController.signal.aborted) break;
-              if (firstTokenTime === 0 && chunk.text) firstTokenTime = Date.now();
-              if (chunk.text) results[comp.id].content += chunk.text;
-              if (chunk.usageMetadata?.candidatesTokenCount) {
-                lastTokens = chunk.usageMetadata.candidatesTokenCount;
+      try {
+        await Promise.all(
+          benchmarkCompetitors.map(async (comp) => {
+            results[comp.id] = { content: "", timing: { ttft: 0, total: 0 } };
+            let firstTokenTime = 0;
+            let lastTokens = 0;
+            const modelStartTime = Date.now();
+
+            try {
+              const stream = streamChat(targetMessages, comp.params, abortController.signal);
+              for await (const chunk of stream) {
+                if (abortController.signal.aborted) break;
+                if (firstTokenTime === 0 && chunk.text) firstTokenTime = Date.now();
+                if (chunk.text) results[comp.id].content += chunk.text;
+                if (chunk.usageMetadata?.candidatesTokenCount) {
+                  lastTokens = chunk.usageMetadata.candidatesTokenCount;
+                }
+                results[comp.id].timing = {
+                  ttft: firstTokenTime ? firstTokenTime - modelStartTime : 0,
+                  total: Date.now() - modelStartTime,
+                  tokens: lastTokens,
+                };
+                scheduleResultsFlush();
               }
-              results[comp.id].timing = {
-                ttft: firstTokenTime ? firstTokenTime - modelStartTime : 0,
-                total: Date.now() - modelStartTime,
-                tokens: lastTokens,
-              };
-              setBenchmarkResults({ ...results });
+            } catch (err) {
+              if (err instanceof Error && err.name === "AbortError") return;
+              results[comp.id].content = "Error: Failed to generate response.";
+              scheduleResultsFlush();
             }
-          } catch (err) {
-            if (err instanceof Error && err.name === "AbortError") return;
-            results[comp.id].content = "Error: Failed to generate response.";
-            setBenchmarkResults({ ...results });
-          }
-        })
-      );
+          })
+        );
+      } finally {
+        flushResultsNow();
+      }
 
       if (abortControllerRef.current === abortController) {
         abortControllerRef.current = null;

@@ -38,6 +38,12 @@ import { WorkspaceOverlays, LazyPanelFallback } from "./components/WorkspaceOver
 import { WorkspaceWelcomeSurface } from "./components/WorkspaceWelcomeSurface";
 import { WorkspaceScrollTrack } from "./components/WorkspaceScrollTrack";
 import { classifyPromptDomain } from "./lib/workspaceHelpers";
+import { extractChatArtifacts } from "./lib/docWorkstation";
+import {
+  computeRightPanelTabVisibility,
+  resolveVisibleRightTab,
+} from "./lib/rightDrawerState";
+import { getWasmShell } from "./lib/webcontainer";
 import {
   getModelDisplayName,
   DEFAULT_GENERATION_PARAMS,
@@ -219,6 +225,10 @@ export default function App() {
 
   // Form / sidebar / settings drawer state
   const [rightSidebarTab, setRightSidebarTab] = useState<"session" | "doc" | "lab">("session");
+  const [explicitArtifactsUnlocked, setExplicitArtifactsUnlocked] = useState(false);
+  const [explicitLabUnlocked, setExplicitLabUnlocked] = useState(false);
+  const [hasWorkspaceFiles, setHasWorkspaceFiles] = useState(false);
+  const [hasActiveServerUrl, setHasActiveServerUrl] = useState(false);
   const [sessionSubTab, setSessionSubTab] = useState<"params" | "presets" | "outline">("params");
   const [labSubTab, setLabSubTab] = useState<"sandbox" | "browser">("sandbox");
   const [outlineSearchQuery, setOutlineSearchQuery] = useState("");
@@ -281,8 +291,15 @@ export default function App() {
   const [llamacppModelName, setLlamacppModelName] = useState<string>("");
   const [llamacppError, setLlamacppError] = useState<string>("");
 
-  // Sync Knowledge Editor form fields on selection change
+  // Sync Knowledge Editor form fields only when selectedKnowledgeId changes
+  const prevSelectedKnowledgeIdRef = useRef<string | null>(selectedKnowledgeId);
   useEffect(() => {
+    const selectionChanged = prevSelectedKnowledgeIdRef.current !== selectedKnowledgeId;
+    prevSelectedKnowledgeIdRef.current = selectedKnowledgeId;
+    if (!selectionChanged) {
+      return;
+    }
+
     if (selectedKnowledgeId && selectedKnowledgeId !== "new") {
       const item = knowledge.find((k) => k.id === selectedKnowledgeId);
       if (item) {
@@ -376,6 +393,36 @@ export default function App() {
       });
   }, [sessions, folders.length, showArchived, activeProjectId]);
 
+  const unlockArtifacts = useCallback(() => {
+    setExplicitArtifactsUnlocked(true);
+  }, []);
+
+  const unlockLab = useCallback(() => {
+    setExplicitLabUnlocked(true);
+  }, []);
+
+  const handleSessionReset = useCallback(() => {
+    setExplicitArtifactsUnlocked(false);
+    setExplicitLabUnlocked(false);
+    setHasWorkspaceFiles(false);
+    setHasActiveServerUrl(false);
+    setRightSidebarTab("session");
+  }, []);
+
+  useEffect(() => {
+    const handleWorkspaceFilesUpdated = (e: Event) => {
+      const detail = (e as CustomEvent<{ action?: string }>).detail;
+      if (detail?.action === "write" || detail?.action === "import") {
+        setHasWorkspaceFiles(true);
+      } else if (detail?.action === "delete" || detail?.action === "mkdir") {
+        setHasWorkspaceFiles(getWasmShell().hasCustomFiles());
+      }
+    };
+    window.addEventListener("workspace-files-updated", handleWorkspaceFilesUpdated);
+    return () =>
+      window.removeEventListener("workspace-files-updated", handleWorkspaceFilesUpdated);
+  }, []);
+
   // Shell Hook (scroll tracking, sidebars, debounced params, attachments, hotkeys)
   const shell = useWorkspaceShell({
     sessions,
@@ -408,6 +455,13 @@ export default function App() {
     setIsSemanticMapOpen,
     setIsKnowledgeHubOpen,
     setIsBenchmarking,
+    isBenchmarking,
+    rightSidebarTab,
+    setRightSidebarTab,
+    labSubTab,
+    setLabSubTab,
+    onUnlockArtifacts: unlockArtifacts,
+    onUnlockLab: unlockLab,
     setIsMathModeOpen,
     setMathModeInitialExpr,
   });
@@ -454,6 +508,7 @@ export default function App() {
     benchmarkResults,
     setBenchmarkResults,
     setIsEditingTitle,
+    onSessionReset: handleSessionReset,
   });
 
   // Domain CRUD Hook
@@ -646,15 +701,16 @@ export default function App() {
     createNewSession: handleStartNewChat,
     openCreateProjectModal,
     handleExportProject,
-    setRightSidebarOpen: shell.setRightSidebarOpen,
-    setRightSidebarTab,
-    setLabSubTab,
-    setLeftSidebarOpen: shell.setLeftSidebarOpen,
+    openRightPanel: shell.openRightPanel,
+    enterBenchmarkMode: shell.enterBenchmarkMode,
+    exitBenchmarkMode: shell.exitBenchmarkMode,
+    unlockArtifacts,
+    unlockLab,
+    isBenchmarking,
     setMathComposerOpen,
     setIsSemanticMapOpen,
     setIsKnowledgeHubOpen,
     setOpenCommand,
-    setIsBenchmarking,
     setIsSettingsOpen,
     setIsBranchTreeOpen,
     setIsOpenSourceInterfacesOpen,
@@ -757,9 +813,13 @@ export default function App() {
     []
   );
 
-  const handleOpenArtifact = useCallback((code: string, language: string) => {
-    setCurrentArtifact({ code, language });
-  }, []);
+  const handleOpenArtifact = useCallback(
+    (code: string, language: string) => {
+      unlockArtifacts();
+      setCurrentArtifact({ code, language });
+    },
+    [unlockArtifacts]
+  );
 
   const handleInsertRawText = useCallback((text: string) => {
     setInput((prev) => (prev ? prev + "\n" + text : text));
@@ -938,11 +998,48 @@ export default function App() {
     ]
   );
 
-  // Derived active session metadata for banners
+  // Derived active session metadata for banners & progressive right-drawer disclosure
   const activeSession = useMemo(
     () => (currentSessionId ? sessions.find((s) => s.id === currentSessionId) : undefined),
     [currentSessionId, sessions]
   );
+  const extractedArtifactCount = useMemo(
+    () => extractChatArtifacts(messages, draftContent).length,
+    [messages, draftContent]
+  );
+  const tabVisibility = useMemo(
+    () =>
+      computeRightPanelTabVisibility({
+        extractedArtifactCount,
+        draftContent,
+        explicitArtifactsUnlocked,
+        isAgenticMode,
+        sessionIsAgentic: activeSession?.isAgentic,
+        messages,
+        hasWorkspaceFiles,
+        hasActiveServerUrl,
+        explicitLabUnlocked,
+      }),
+    [
+      extractedArtifactCount,
+      draftContent,
+      explicitArtifactsUnlocked,
+      isAgenticMode,
+      activeSession?.isAgentic,
+      messages,
+      hasWorkspaceFiles,
+      hasActiveServerUrl,
+      explicitLabUnlocked,
+    ]
+  );
+
+  useEffect(() => {
+    const safeTab = resolveVisibleRightTab(rightSidebarTab, tabVisibility);
+    if (safeTab !== rightSidebarTab) {
+      setRightSidebarTab(safeTab);
+    }
+  }, [rightSidebarTab, tabVisibility]);
+
   const childBranchCount = useMemo(() => {
     if (!currentSessionId || activeSession?.forkOrigin) return 0;
     return sessions.filter((s) => s.forkOrigin?.parentId === currentSessionId).length;
@@ -977,8 +1074,8 @@ export default function App() {
             toggleSemanticMap={shell.toggleSemanticMap}
             toggleKnowledgeHub={shell.toggleKnowledgeHub}
             toggleMathMode={shell.toggleMathMode}
-            setRightSidebarOpen={shell.setRightSidebarOpen}
-            setRightSidebarTab={setRightSidebarTab}
+            enterBenchmarkMode={shell.enterBenchmarkMode}
+            exitBenchmarkMode={shell.exitBenchmarkMode}
             setIsSettingsOpen={setIsSettingsOpen}
             setIsBranchTreeOpen={setIsBranchTreeOpen}
             sessions={sessions}
@@ -1347,6 +1444,12 @@ export default function App() {
                 setIsBenchmarking={setIsBenchmarking}
                 rightSidebarTab={rightSidebarTab}
                 setRightSidebarTab={setRightSidebarTab}
+                showArtifactsTab={tabVisibility.showArtifacts}
+                showLabTab={tabVisibility.showLab}
+                onOpenWorkstation={(tab) => {
+                  shell.openRightPanel(tab, tab === "lab" ? labSubTab : undefined);
+                }}
+                onLabServerReady={() => setHasActiveServerUrl(true)}
                 sessionSubTab={sessionSubTab}
                 setSessionSubTab={setSessionSubTab}
                 labSubTab={labSubTab}
@@ -1494,14 +1597,15 @@ export default function App() {
           createNewSession={handleStartNewChat}
           setIsSemanticMapOpen={setIsSemanticMapOpen}
           setIsBranchTreeOpen={setIsBranchTreeOpen}
-          setIsBenchmarking={setIsBenchmarking}
+          enterBenchmarkMode={shell.enterBenchmarkMode}
           setIsOpenSourceInterfacesOpen={setIsOpenSourceInterfacesOpen}
           setDiffReviewState={setDiffReviewState}
           handleCompactContext={chatStream.handleCompactContext}
           setSelectedTraceMessage={setSelectedTraceMessage}
           setSelectedTraceTurn={setSelectedTraceTurn}
-          setRightSidebarOpen={shell.setRightSidebarOpen}
-          setRightSidebarTab={setRightSidebarTab}
+          openRightPanel={shell.openRightPanel}
+          unlockArtifacts={unlockArtifacts}
+          unlockLab={unlockLab}
           selectSlashCommand={slash.selectSlashCommand}
           openCreateProjectModal={openCreateProjectModal}
           projectImportInputRef={projectImportInputRef}

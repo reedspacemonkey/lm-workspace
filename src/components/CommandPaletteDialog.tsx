@@ -2,6 +2,7 @@ import React, { useMemo } from "react";
 import {
   Activity,
   Database,
+  FileText,
   Folder,
   FolderPlus,
   Ghost,
@@ -62,6 +63,8 @@ interface CommandPaletteDialogProps {
   onToggleSelfHeal: () => void;
   onOpenTrace: () => void;
   onOpenGitVcs: () => void;
+  onOpenArtifacts: () => void;
+  onOpenLab: () => void;
   onOpenStorageMonitor: () => void;
   onSelectSlashCommand: (command: string) => void;
   onSelectProject: (projectId: string | null, label: string) => void;
@@ -96,6 +99,8 @@ export function CommandPaletteDialog({
   onToggleSelfHeal,
   onOpenTrace,
   onOpenGitVcs,
+  onOpenArtifacts,
+  onOpenLab,
   onOpenStorageMonitor,
   onSelectSlashCommand,
   onSelectProject,
@@ -328,6 +333,44 @@ export function CommandPaletteDialog({
               </span>
             </div>
             <span className="text-[11px] font-mono text-muted-foreground">/trace</span>
+          </CommandItem>
+
+          <CommandItem
+            value="open artifacts canvas document latex workstation|artifact docs"
+            onSelect={() => {
+              onOpenChange(false);
+              onOpenArtifacts();
+            }}
+            className={commandItemClass}
+          >
+            <div className="flex items-center gap-3.5">
+              <div className="w-6 h-6 rounded-lg bg-primary/10 flex items-center justify-center text-primary">
+                <FileText className="w-4 h-4" />
+              </div>
+              <span className="text-[13px] font-semibold text-foreground">
+                Open Artifacts
+              </span>
+            </div>
+            <span className="text-[11px] font-mono text-muted-foreground">/artifacts</span>
+          </CommandItem>
+
+          <CommandItem
+            value="open lab sandbox terminal wasmsh python files web browser|workbench"
+            onSelect={() => {
+              onOpenChange(false);
+              onOpenLab();
+            }}
+            className={commandItemClass}
+          >
+            <div className="flex items-center gap-3.5">
+              <div className="w-6 h-6 rounded-lg bg-indigo-500/10 flex items-center justify-center text-indigo-500">
+                <Terminal className="w-4 h-4" />
+              </div>
+              <span className="text-[13px] font-semibold text-foreground">
+                Open Lab
+              </span>
+            </div>
+            <span className="text-[11px] font-mono text-muted-foreground">/lab</span>
           </CommandItem>
 
           <CommandItem

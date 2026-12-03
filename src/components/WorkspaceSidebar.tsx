@@ -96,10 +96,8 @@ export interface WorkspaceSidebarProps {
   toggleSemanticMap: (e?: React.MouseEvent) => void;
   toggleKnowledgeHub: (e?: React.MouseEvent) => void;
   toggleMathMode: (e?: React.MouseEvent) => void;
-  setRightSidebarOpen: React.Dispatch<React.SetStateAction<boolean>>;
-  setRightSidebarTab: React.Dispatch<
-    React.SetStateAction<"session" | "doc" | "lab">
-  >;
+  enterBenchmarkMode: () => void;
+  exitBenchmarkMode: () => void;
   setIsSettingsOpen: React.Dispatch<React.SetStateAction<boolean>>;
   setIsBranchTreeOpen: React.Dispatch<React.SetStateAction<boolean>>;
   sessions: db.ChatSession[];
@@ -186,8 +184,8 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = memo(({
   toggleSemanticMap,
   toggleKnowledgeHub,
   toggleMathMode,
-  setRightSidebarOpen,
-  setRightSidebarTab,
+  enterBenchmarkMode,
+  exitBenchmarkMode,
   setIsSettingsOpen,
   setIsBranchTreeOpen,
   sessions,
@@ -990,23 +988,21 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = memo(({
                   )}
                   onClick={() => {
                     if (isBenchmarking) {
-                      setIsBenchmarking(false);
+                      exitBenchmarkMode();
                       if (sessions.length > 0) {
                         loadSession(sessions[0]);
                       } else {
                         createNewSession();
                       }
                     } else {
-                      setIsBenchmarking(true);
                       setIsMathModeOpen(false);
                       setIsSemanticMapOpen(false);
                       setIsKnowledgeHubOpen(false);
                       setOpenCommand(false);
-                      setRightSidebarOpen(true);
-                      setRightSidebarTab("session");
                       setCurrentSessionId(null);
                       activeSessionIdRef.current = null;
                       setMessages([]);
+                      enterBenchmarkMode();
                     }
                   }}
                 >

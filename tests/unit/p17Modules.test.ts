@@ -177,7 +177,9 @@ describe("P17 VectorRAG Incremental Caching & DocWorkstation", () => {
 
   it("renders sandbox srcdoc and clean print HTML across markdown and slides modes", () => {
     const srcdoc = buildDocSandboxSrcdoc("<div>Hello Sandbox</div>");
-    expect(srcdoc).toContain("cdn.tailwindcss.com");
+    expect(srcdoc).not.toContain("cdn.tailwindcss.com");
+    expect(srcdoc).toContain("window.tailwind");
+    expect(srcdoc).toContain("<style>");
     expect(srcdoc).toContain("<div>Hello Sandbox</div>");
 
     const mdElements = parseDocElements("# Spec\n\nBody paragraph.", "markdown");
