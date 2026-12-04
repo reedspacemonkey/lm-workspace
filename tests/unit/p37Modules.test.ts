@@ -146,13 +146,14 @@ describe("P37 Bounded HTTP Streams, Deferred Downloads, Sanitized Requests & Inp
     }
   });
 
-  it("wires bounded stream reads & credential sanitization in toolExecutor, SettingsIntegrations, WebBrowserPanel & mcpClient", async () => {
+  it("wires bounded stream reads & server-proxy execution in toolExecutor, SettingsIntegrations, WebBrowserPanel & mcpClient", async () => {
     const fetchMock = vi.fn(async () => ({
       ok: true,
       status: 200,
       statusText: "OK",
       body: null,
-      text: async () => JSON.stringify({ ok: true }),
+      text: async () =>
+        JSON.stringify({ ok: true, status: 200, resultText: JSON.stringify({ ok: true }) }),
     })) as unknown as typeof fetch;
 
     const result = await executeSingleAgentToolCall(
@@ -183,9 +184,17 @@ describe("P37 Bounded HTTP Streams, Deferred Downloads, Sanitized Requests & Inp
 
     expect(result).toMatchObject({ ok: true });
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    const calledUrl = String((fetchMock as any).mock.calls[0][0]);
-    expect(calledUrl).toContain("key=abc");
-    expect(calledUrl).toContain("city=Seattle");
+    const [calledUrl, calledInit] = (fetchMock as any).mock.calls[0];
+    expect(calledUrl).toBe("/api/tools/execute");
+    const bodyJson = JSON.parse(String(calledInit?.body || "{}"));
+    expect(bodyJson).toMatchObject({
+      toolId: "c1",
+      url: "https://api.example.com/weather",
+      method: "GET",
+      args: { city: "Seattle" },
+    });
+    expect(bodyJson.apiKeyValue).toBeUndefined();
+    expect(JSON.stringify(bodyJson)).not.toContain("abc");
 
     for (const relPath of [
       "src/components/SettingsIntegrations.tsx",

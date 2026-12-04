@@ -26,7 +26,11 @@ import {
   isAllowedWsOrigin,
   sanitizeMcpHeaders,
   parseAcceptEncoding,
+  sanitizeOpenApiResponseSchema,
+  resolveToolConflictPlan,
+  stripSecretsFromCustomAddons,
 } from "./src/lib/serverSecurity";
+import { ToolSecretStore, executeServerToolRequest } from "./src/lib/toolSecretStore";
 
 dotenv.config();
 
@@ -81,6 +85,8 @@ const EXTRA_STDIO_COMMANDS = (process.env.MCP_STDIO_ALLOWED_COMMANDS || "")
   .split(",")
   .map((s) => s.trim())
   .filter(Boolean);
+
+const toolSecretStore = new ToolSecretStore(path.resolve(WORKSPACE_ROOT, ".uaw-tool-secrets.json"));
 
 const llmRateLimiter = createFixedWindowRateLimiter({ windowMs: 60_000, maxRequests: 60 });
 const mcpRateLimiter = createFixedWindowRateLimiter({ windowMs: 60_000, maxRequests: 90 });
@@ -236,14 +242,22 @@ app.post("/api/chat/stream", enforceApiRateLimit(llmRateLimiter), async (req, re
     return;
   }
 
-  const tools: any[] = [];
-  if (params?.googleSearch) {
-    tools.push({ googleSearch: {} });
+  // Validate OpenAPI 3.0.3 structured output schema before opening SSE stream
+  let structuredResponseSchema: Record<string, any> | undefined;
+  if (params?.structuredOutputEnabled) {
+    const schemaCheck = sanitizeOpenApiResponseSchema(params.responseSchemaJson);
+    if (!schemaCheck.valid || !schemaCheck.schema) {
+      res.status(400).json({
+        error: schemaCheck.error || "Invalid OpenAPI 3.0.3 structured output schema.",
+      });
+      return;
+    }
+    structuredResponseSchema = schemaCheck.schema;
   }
 
   const customFunctions: any[] = [];
 
-  if (params?.crossChatContext) {
+  if (params?.crossChatContext === true) {
     customFunctions.push({
       name: "search_past_sessions",
       description:
@@ -263,12 +277,12 @@ app.post("/api/chat/stream", enforceApiRateLimit(llmRateLimiter), async (req, re
 
   const activeFunctions: any[] = [];
 
-  if (params?.enableWorkspace !== false) {
+  if (params?.enableWorkspace === true) {
     activeFunctions.push(
       {
         name: "execute_terminal_command",
         description:
-          "Execute a command in the WebContainer terminal natively inside the workspace. For example: 'npm install', 'ls -la', 'node script.js'",
+          "Execute a command in the workspace sandbox terminal natively inside the workspace. For example: 'npm install', 'ls -la', 'node script.js'",
         parameters: {
           type: "OBJECT",
           properties: {
@@ -282,7 +296,7 @@ app.post("/api/chat/stream", enforceApiRateLimit(llmRateLimiter), async (req, re
       },
       {
         name: "write_file",
-        description: "Write content to a file in the WebContainer sandbox filesystem.",
+        description: "Write content to a file in the workspace sandbox filesystem.",
         parameters: {
           type: "OBJECT",
           properties: {
@@ -300,7 +314,7 @@ app.post("/api/chat/stream", enforceApiRateLimit(llmRateLimiter), async (req, re
       },
       {
         name: "read_file",
-        description: "Read the contents of a file in the WebContainer sandbox filesystem.",
+        description: "Read the contents of a file in the workspace sandbox filesystem.",
         parameters: {
           type: "OBJECT",
           properties: {
@@ -315,7 +329,7 @@ app.post("/api/chat/stream", enforceApiRateLimit(llmRateLimiter), async (req, re
       {
         name: "list_workspace_files",
         description:
-          "List files and directories within the WebContainer workspace virtual filesystem. Returns an array of file/directory entries.",
+          "List files and directories within the workspace virtual filesystem. Returns an array of file/directory entries.",
         parameters: {
           type: "OBJECT",
           properties: {
@@ -329,7 +343,7 @@ app.post("/api/chat/stream", enforceApiRateLimit(llmRateLimiter), async (req, re
       {
         name: "delete_workspace_file",
         description:
-          "Delete a file or recursively remove a directory from the WebContainer workspace filesystem.",
+          "Delete a file or recursively remove a directory from the workspace filesystem.",
         parameters: {
           type: "OBJECT",
           properties: {
@@ -344,7 +358,7 @@ app.post("/api/chat/stream", enforceApiRateLimit(llmRateLimiter), async (req, re
     );
   }
 
-  if (params?.enablePython !== false) {
+  if (params?.enablePython === true) {
     activeFunctions.push({
       name: "execute_python_code",
       description:
@@ -362,7 +376,7 @@ app.post("/api/chat/stream", enforceApiRateLimit(llmRateLimiter), async (req, re
     });
   }
 
-  if (params?.enableUrlReader !== false) {
+  if (params?.enableUrlReader === true) {
     activeFunctions.push({
       name: "read_url_content",
       description:
@@ -433,8 +447,9 @@ app.post("/api/chat/stream", enforceApiRateLimit(llmRateLimiter), async (req, re
     activeFunctions.map((decl) => decl.name).filter(Boolean)
   );
 
-  if (params?.customApiAddons && Array.isArray(params.customApiAddons)) {
-    params.customApiAddons.forEach((addon: any) => {
+  const safeCustomAddons = stripSecretsFromCustomAddons<any>(params?.customApiAddons);
+  if (safeCustomAddons.length > 0) {
+    safeCustomAddons.forEach((addon: any) => {
       if (addon?.isEnabled && addon?.name) {
         const sanitizedName = sanitizeGeminiFunctionName(addon.name);
         if (!sanitizedName || seenFunctionNames.has(sanitizedName)) {
@@ -448,9 +463,14 @@ app.post("/api/chat/stream", enforceApiRateLimit(llmRateLimiter), async (req, re
             addon.schemaJson.trim() &&
             addon.schemaJson.length <= 256 * 1024
           ) {
-            const parsedSchema = JSON.parse(addon.schemaJson);
-            if (parsedSchema && typeof parsedSchema === "object" && !Array.isArray(parsedSchema)) {
-              parametersObj = parsedSchema;
+            const schemaCheck = sanitizeOpenApiResponseSchema(addon.schemaJson);
+            if (schemaCheck.valid && schemaCheck.schema) {
+              parametersObj = schemaCheck.schema;
+            } else {
+              const parsedSchema = JSON.parse(addon.schemaJson);
+              if (parsedSchema && typeof parsedSchema === "object" && !Array.isArray(parsedSchema)) {
+                parametersObj = parsedSchema;
+              }
             }
           }
         } catch (e) {
@@ -459,7 +479,7 @@ app.post("/api/chat/stream", enforceApiRateLimit(llmRateLimiter), async (req, re
         seenFunctionNames.add(sanitizedName);
         customFunctions.push({
           name: sanitizedName,
-          description: (addon.description || "") + " [Addon API Tool]",
+          description: (addon.description || "") + " [Custom Executable Function]",
           parameters: parametersObj,
         });
       }
@@ -516,9 +536,11 @@ app.post("/api/chat/stream", enforceApiRateLimit(llmRateLimiter), async (req, re
     }
   }
 
-  if (allFunctionDeclarations.length > 0) {
-    tools.push({ functionDeclarations: allFunctionDeclarations });
-  }
+  const toolConflictPlan = resolveToolConflictPlan({
+    structuredOutputActive: Boolean(structuredResponseSchema),
+    googleSearchRequested: params?.googleSearch === true,
+    functionDeclarations: allFunctionDeclarations,
+  });
 
   const activeModel = resolveGeminiModelAlias(params?.model);
   const thinkingLevelName = resolveThinkingLevelName(params?.thinking, activeModel);
@@ -529,7 +551,7 @@ app.post("/api/chat/stream", enforceApiRateLimit(llmRateLimiter), async (req, re
     typeof params?.systemInstruction === "string" ? params.systemInstruction : "";
   if (params?.enableWorkspaceDocs) {
     finalSystemInstruction +=
-      "\n[WORKSPACE SYSTEM GUIDANCE]\nYou are operating inside LM Workspace with integrated LaTeX editor, D3 semantic map, WebContainer terminal, Python Pyodide engine, and CORS browser scraper.";
+      "\n[WORKSPACE SYSTEM GUIDANCE]\nYou are operating inside LM Workspace with integrated LaTeX editor, D3 semantic map, sandbox terminal, Python Pyodide engine, and CORS browser scraper.";
   }
   if (typeof params?.steeringPrompt === "string" && params.steeringPrompt.trim()) {
     finalSystemInstruction += `\n\n[STEERING INSTRUCTION]\n${params.steeringPrompt}`;
@@ -541,6 +563,10 @@ app.post("/api/chat/stream", enforceApiRateLimit(llmRateLimiter), async (req, re
   res.setHeader("Connection", "keep-alive");
   res.setHeader("X-Accel-Buffering", "no");
   res.flushHeaders?.();
+
+  if (toolConflictPlan.notice) {
+    res.write(`data: ${JSON.stringify({ text: "", notice: toolConflictPlan.notice })}\n\n`);
+  }
 
   let isClientDisconnected = false;
   const streamAbortController = new AbortController();
@@ -586,7 +612,9 @@ app.post("/api/chat/stream", enforceApiRateLimit(llmRateLimiter), async (req, re
             ),
             stopSequences: sanitizedStreamConfig.stopSequences,
             thinkingConfig: isThinkingActive ? { thinkingLevel } : undefined,
-            tools: tools.length > 0 ? tools : undefined,
+            tools: toolConflictPlan.tools,
+            responseMimeType: structuredResponseSchema ? "application/json" : undefined,
+            responseSchema: structuredResponseSchema || undefined,
             safetySettings: sanitizedStreamConfig.safetySettings,
             frequencyPenalty: sanitizedStreamConfig.frequencyPenalty,
             presencePenalty: sanitizedStreamConfig.presencePenalty,
@@ -636,7 +664,13 @@ app.post("/api/chat/stream", enforceApiRateLimit(llmRateLimiter), async (req, re
         );
         if (!isClientDisconnected && !res.writableEnded) {
           res.write(
-            `data: ${JSON.stringify({ text: `\n\n> 🛡️ **Gateway Fallback Tier Activated**: Primary model (${activeModel}) encountered rate/quota constraints. Automatically cascaded to high-throughput fallback tier (gemini-3.1-flash-lite)...\n\n` })}\n\n`
+            `data: ${JSON.stringify({
+              text: structuredResponseSchema
+                ? ""
+                : `\n\n> 🛡️ **Gateway Fallback Tier Activated**: Primary model (${activeModel}) encountered rate/quota constraints. Automatically cascaded to fallback tier (gemini-3.1-flash-lite)...\n\n`,
+              fallbackModel: "gemini-3.1-flash-lite",
+              primaryModel: activeModel,
+            })}\n\n`
           );
         }
 
@@ -667,7 +701,9 @@ app.post("/api/chat/stream", enforceApiRateLimit(llmRateLimiter), async (req, re
                 thinkingConfig: fallbackThinkingLevel
                   ? { thinkingLevel: fallbackThinkingLevel }
                   : undefined,
-                tools: tools.length > 0 ? tools : undefined,
+                tools: toolConflictPlan.tools,
+                responseMimeType: structuredResponseSchema ? "application/json" : undefined,
+                responseSchema: structuredResponseSchema || undefined,
                 safetySettings: sanitizedStreamConfig.safetySettings,
                 abortSignal: streamAbortController.signal,
               },
@@ -720,7 +756,16 @@ app.post("/api/generate", enforceApiRateLimit(llmRateLimiter), async (req, res) 
   });
 
   try {
-    const { model, contents, prompt, config, systemInstruction, generationConfig } = req.body || {};
+    const {
+      model,
+      contents,
+      prompt,
+      config,
+      systemInstruction,
+      generationConfig,
+      structuredOutputEnabled,
+      responseSchemaJson,
+    } = req.body || {};
     const rawContents = contents ?? prompt;
     const sanitizedContents =
       typeof rawContents === "string"
@@ -741,14 +786,32 @@ app.post("/api/generate", enforceApiRateLimit(llmRateLimiter), async (req, res) 
     }
     const requestContents = sanitizedContents;
 
+    const rawSchemaInput =
+      config?.responseSchema ??
+      generationConfig?.responseSchema ??
+      (structuredOutputEnabled ? responseSchemaJson : undefined);
+    let sanitizedResponseSchema: Record<string, any> | undefined;
+    if (structuredOutputEnabled || rawSchemaInput !== undefined) {
+      const schemaCheck = sanitizeOpenApiResponseSchema(rawSchemaInput);
+      if (!schemaCheck.valid || !schemaCheck.schema) {
+        return res.status(400).json({
+          error: schemaCheck.error || "Invalid OpenAPI 3.0.3 response schema.",
+        });
+      }
+      sanitizedResponseSchema = schemaCheck.schema;
+    }
+
     const activeModel = resolveGeminiModelAlias(model);
     const sanitizedGenConfig = sanitizeGenerationConfig(generationConfig);
     const sanitizedConfig = sanitizeGenerationConfig(config);
     const mergedConfig =
-      sanitizedGenConfig || sanitizedConfig || typeof systemInstruction === "string"
+      sanitizedGenConfig || sanitizedConfig || sanitizedResponseSchema || typeof systemInstruction === "string"
         ? {
             ...(sanitizedGenConfig || {}),
             ...(sanitizedConfig || {}),
+            ...(sanitizedResponseSchema
+              ? { responseMimeType: "application/json", responseSchema: sanitizedResponseSchema }
+              : {}),
             ...(typeof systemInstruction === "string" && systemInstruction.trim()
               ? { systemInstruction }
               : {}),
@@ -757,6 +820,7 @@ app.post("/api/generate", enforceApiRateLimit(llmRateLimiter), async (req, res) 
         : { abortSignal: abortController.signal };
 
     let response: any;
+    let fallbackModelUsed: string | undefined;
     try {
       response = await executeWithRetry(
         "Generate",
@@ -790,6 +854,7 @@ app.post("/api/generate", enforceApiRateLimit(llmRateLimiter), async (req, res) 
         console.warn(
           `[Gemini Generate Gateway] Primary model ${activeModel} hit quota/error. Cascading defensively to fallback tier gemini-3.1-flash-lite...`
         );
+        fallbackModelUsed = "gemini-3.1-flash-lite";
         response = await executeWithRetry(
           "Generate Fallback",
           () =>
@@ -811,6 +876,7 @@ app.post("/api/generate", enforceApiRateLimit(llmRateLimiter), async (req, res) 
     res.json({
       text: response?.text ?? "",
       usageMetadata: response?.usageMetadata,
+      ...(fallbackModelUsed ? { fallbackModel: fallbackModelUsed } : {}),
     });
   } catch (error: any) {
     if (isClientDisconnected || abortController.signal.aborted) {
@@ -819,6 +885,53 @@ app.post("/api/generate", enforceApiRateLimit(llmRateLimiter), async (req, res) 
     }
     console.error("Gemini Generate Error:", error?.message || error);
     res.status(500).json({ error: error?.message || "Failed to generate content" });
+  }
+});
+
+// 2b. Server-Side Tool Secret Store & Proxy Execution Gateway
+app.post("/api/tools/secrets", enforceApiRateLimit(mcpRateLimiter), (req, res) => {
+  try {
+    const { toolId, headerName, queryParamName, secretValue } = req.body || {};
+    const status = toolSecretStore.setSecret({
+      toolId,
+      headerName,
+      queryParamName,
+      secretValue,
+    });
+    res.json(status);
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || "Invalid tool secret payload" });
+  }
+});
+
+app.get("/api/tools/secrets/status", enforceApiRateLimit(mcpRateLimiter), (_req, res) => {
+  res.json({ secrets: toolSecretStore.getStatusMap() });
+});
+
+app.delete("/api/tools/secrets/:toolId", enforceApiRateLimit(mcpRateLimiter), (req, res) => {
+  const deleted = toolSecretStore.deleteSecret(req.params.toolId);
+  res.json({ deleted, toolId: req.params.toolId });
+});
+
+app.post("/api/tools/execute", enforceApiRateLimit(mcpRateLimiter), async (req, res) => {
+  try {
+    const { toolId, url, method, headers, queryParamMap, bodyTemplate, args } = req.body || {};
+    const outcome = await executeServerToolRequest(
+      { toolId, url, method, headers, queryParamMap, bodyTemplate, args },
+      {
+        secretStore: toolSecretStore,
+        allowLocalhost: ALLOW_LOCALHOST_MCP,
+        allowedHosts: MCP_ALLOWED_HOSTS,
+      }
+    );
+    res.status(outcome.statusCode).json(outcome.payload);
+  } catch (err: any) {
+    res.status(500).json({
+      ok: false,
+      status: 500,
+      resultText: "",
+      error: err?.message || "Tool execution proxy failed",
+    });
   }
 });
 

@@ -10,10 +10,10 @@ import { vectorIndex } from "./vectorRAG";
 import {
   formatGeminiMcpFunctionName,
   normalizeSafeVirtualPath,
-  prepareCustomApiRequest,
   sanitizeGeminiFunctionName,
   validateMcpHttpUrl,
 } from "./serverSecurity";
+import { executeSandboxedJavaScript } from "./wasmShell";
 import { readBoundedResponseText } from "./utils";
 
 const MAX_TOOL_TERMINAL_OUTPUT_CHARS = 256 * 1024;
@@ -606,39 +606,102 @@ export async function executeSingleAgentToolCall(
           addon.name === name || sanitizeGeminiFunctionName(addon.name) === name
       );
       if (matchedAddon && matchedAddon.isEnabled) {
-        const isMutatingApi = matchedAddon.method && matchedAddon.method !== "GET";
+        const isLocalJsHandler =
+          !String(matchedAddon.url || "").trim() &&
+          typeof matchedAddon.handlerCode === "string" &&
+          matchedAddon.handlerCode.trim().length > 0;
+        const isMutatingApi =
+          isLocalJsHandler || (matchedAddon.method && matchedAddon.method !== "GET");
         const approved = !isMutatingApi
           ? true
           : await ctx.requestToolApproval(
               name,
               "Custom API",
               "high",
-              `Send HTTP ${matchedAddon.method} request to ${matchedAddon.url}`,
+              isLocalJsHandler
+                ? `Run local sandboxed JavaScript handler "${matchedAddon.name}"`
+                : `Send HTTP ${matchedAddon.method || "GET"} request via server proxy to ${matchedAddon.url}`,
               args || {}
             );
         if (!approved) {
           functionResult = {
             deniedByUser: true,
             success: false,
-            error: "Custom API call denied by user via HITL Permission Gate.",
+            error: "Custom function call denied by user via HITL Permission Gate.",
           };
+        } else if (isLocalJsHandler) {
+          const execRes = executeSandboxedJavaScript(matchedAddon.handlerCode, args || {});
+          if (execRes.exitCode !== 0) {
+            functionResult = {
+              success: false,
+              stdout: execRes.stdout,
+              stderr: execRes.stderr,
+              exitCode: execRes.exitCode,
+              error: execRes.stderr.trim() || "Sandboxed JavaScript handler failed.",
+            };
+          } else {
+            const trimmedOut = execRes.stdout.trim();
+            if (trimmedOut) {
+              try {
+                functionResult = JSON.parse(trimmedOut);
+              } catch {
+                functionResult = {
+                  success: true,
+                  stdout: execRes.stdout,
+                };
+              }
+            } else {
+              functionResult = { success: true, stdout: "" };
+            }
+          }
         } else {
-          const prepared = prepareCustomApiRequest(matchedAddon, args);
           const fetchOptions: RequestInit = {
-            method: prepared.method,
-            headers: prepared.headers,
-            ...(prepared.body !== undefined ? { body: prepared.body } : {}),
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              toolId: matchedAddon.id,
+              url: matchedAddon.url,
+              method: matchedAddon.method || "GET",
+              ...(matchedAddon.queryParamMap ? { queryParamMap: matchedAddon.queryParamMap } : {}),
+              ...(matchedAddon.bodyTemplate ? { bodyTemplate: matchedAddon.bodyTemplate } : {}),
+              args: args || {},
+            }),
             ...(typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
-              ? { signal: AbortSignal.timeout(15000) }
+              ? { signal: AbortSignal.timeout(16000) }
               : {}),
           };
 
-          const res = await doFetch(prepared.url, fetchOptions);
+          const res = await doFetch("/api/tools/execute", fetchOptions);
           if (!res.ok) {
-            await res.body?.cancel?.().catch(() => {});
-            throw new Error(`API HTTP Error: ${res.status} ${res.statusText}`);
+            const errRaw = await readBoundedResponseText(res, MAX_TOOL_READ_FILE_CHARS).catch(() => "");
+            let errPayload: any = null;
+            try {
+              errPayload = errRaw ? JSON.parse(errRaw) : null;
+            } catch {}
+            throw new Error(
+              errPayload?.error || `API HTTP Error: ${res.status} ${res.statusText}`.trim()
+            );
           }
-          const textData = await readBoundedResponseText(res, MAX_TOOL_READ_FILE_CHARS);
+
+          const proxyRaw = await readBoundedResponseText(res, MAX_TOOL_READ_FILE_CHARS);
+          let proxyPayload: any = null;
+          try {
+            proxyPayload = proxyRaw ? JSON.parse(proxyRaw) : null;
+          } catch {
+            proxyPayload = null;
+          }
+
+          if (!proxyPayload || typeof proxyPayload !== "object") {
+            throw new Error("Invalid response from server tool execution proxy.");
+          }
+          if (!proxyPayload.ok) {
+            throw new Error(
+              proxyPayload.error ||
+                `API HTTP Error: ${proxyPayload.status || 502} ${proxyPayload.statusText || ""}`.trim()
+            );
+          }
+
+          const textData = typeof proxyPayload.resultText === "string" ? proxyPayload.resultText : "";
           try {
             functionResult = JSON.parse(textData);
           } catch {

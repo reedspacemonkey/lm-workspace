@@ -194,6 +194,12 @@ export const RightPanelBenchmarking: React.FC<RightPanelBenchmarkingProps> = mem
                   <SelectItem value="16384" className="text-[11px] font-mono tabular-nums">
                     16,384
                   </SelectItem>
+                  <SelectItem value="32768" className="text-[11px] font-mono tabular-nums">
+                    32,768
+                  </SelectItem>
+                  <SelectItem value="65536" className="text-[11px] font-mono tabular-nums">
+                    65,536
+                  </SelectItem>
                 </SelectContent>
               </Select>
             </div>

@@ -16,7 +16,12 @@ import { Separator } from "@/components/ui/separator";
 import { toast } from "sonner";
 import { cn, readBoundedResponseText } from "@/lib/utils";
 import { connectMcpServer, callMcpWebSocket, callMcpSSE, callMcpStdio, normalizeMcpStdioConfig } from "@/lib/mcpClient";
-import { isSafeHttpUrl, isSafeWebSocketUrl, prepareCustomApiRequest } from "@/lib/serverSecurity";
+import {
+  isSafeHttpUrl,
+  isSafeWebSocketUrl,
+  sanitizeOpenApiResponseSchema,
+} from "@/lib/serverSecurity";
+import { executeSandboxedJavaScript } from "@/lib/wasmShell";
 import { GoogleGIcon } from "./CustomIcons";
 
 function parseJsonObjectInput(raw: string, label: string): Record<string, any> {
@@ -49,10 +54,14 @@ export function SettingsIntegrationsSection({
   const [systemWidgetsCollapsed, setSystemWidgetsCollapsed] = useState(false);
 
   const [newApi, setNewApi] = useState({
+    mode: "http" as "http" | "js",
     name: "",
     description: "",
     url: "",
     method: "GET" as "GET" | "POST",
+    queryParamMapJson: "",
+    bodyTemplate: "",
+    handlerCode: 'const q = String(args?.query || "").trim();\nreturn { result: q.toUpperCase(), length: q.length };',
     apiKeyHeaderName: "",
     apiKeyValue: "",
     apiKeyLocation: "none" as "header" | "query" | "none",
@@ -64,6 +73,10 @@ export function SettingsIntegrationsSection({
       required: ["query"]
     }, null, 2),
   });
+
+  const [secretStatusMap, setSecretStatusMap] = useState<
+    Record<string, { configured: boolean; headerName?: string; queryParamName?: string; hint?: string }>
+  >({});
 
   const [newMcp, setNewMcp] = useState({
     name: "",
@@ -95,8 +108,31 @@ export function SettingsIntegrationsSection({
   const testApiAbortRef = useRef<AbortController | null>(null);
   const testMcpRunIdRef = useRef(0);
 
+  const refreshSecretStatuses = async () => {
+    try {
+      const res = await fetch("/api/tools/secrets/status", {
+        ...(typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+          ? { signal: AbortSignal.timeout(5000) }
+          : {}),
+      });
+      if (!res.ok) {
+        await res.body?.cancel?.().catch(() => {});
+        return;
+      }
+      const raw = await readBoundedResponseText(res, 128_000).catch(() => "");
+      const parsed = raw ? JSON.parse(raw) : null;
+      if (!isMountedRef.current || !parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      if (parsed.secrets && typeof parsed.secrets === "object" && !Array.isArray(parsed.secrets)) {
+        setSecretStatusMap(parsed.secrets);
+      }
+    } catch {
+      // Ignore offline/test environment fetch errors
+    }
+  };
+
   useEffect(() => {
     isMountedRef.current = true;
+    void refreshSecretStatuses();
     return () => {
       isMountedRef.current = false;
       testMcpRunIdRef.current += 1;
@@ -105,30 +141,146 @@ export function SettingsIntegrationsSection({
     };
   }, []);
 
-  const handleAddApi = () => {
-    if (!newApi.name || !newApi.url) return;
+  const handleAddApi = async () => {
+    if (!newApi.name.trim()) return;
+    if (newApi.schemaJson.trim()) {
+      const check = sanitizeOpenApiResponseSchema(newApi.schemaJson);
+      if (!check.valid) {
+        toast.error(check.error || "Parameters schema must be a valid OpenAPI 3.0.3 JSON object");
+        return;
+      }
+    }
+
+    if (newApi.mode === "js") {
+      if (!newApi.handlerCode.trim()) {
+        toast.error("Sandboxed JavaScript handler code cannot be empty.");
+        return;
+      }
+      const id = "api_" + Date.now();
+      const newAddon = {
+        id,
+        name: newApi.name.replace(/[^a-zA-Z0-9_]/g, "_"),
+        description: newApi.description,
+        url: "",
+        method: "POST" as const,
+        apiKeyLocation: "none" as const,
+        handlerCode: newApi.handlerCode,
+        schemaJson: newApi.schemaJson,
+        isEnabled: true,
+      };
+      setAppSettings({
+        ...appSettings,
+        customApiAddons: [...(appSettings.customApiAddons || []), newAddon],
+      });
+      setNewApi({
+        mode: "http",
+        name: "",
+        description: "",
+        url: "",
+        method: "GET",
+        queryParamMapJson: "",
+        bodyTemplate: "",
+        handlerCode: 'const q = String(args?.query || "").trim();\nreturn { result: q.toUpperCase(), length: q.length };',
+        apiKeyHeaderName: "",
+        apiKeyValue: "",
+        apiKeyLocation: "none",
+        schemaJson: JSON.stringify({
+          type: "OBJECT",
+          properties: {
+            query: { type: "STRING", description: "Search query or parameters" }
+          },
+          required: ["query"]
+        }, null, 2),
+      });
+      toast.success("Saved sandboxed JavaScript executable function!");
+      return;
+    }
+
+    if (!newApi.url.trim()) return;
     if (!isSafeHttpUrl(newApi.url.trim())) {
       toast.error("Endpoint URL must start with http:// or https://");
       return;
     }
-    if (newApi.schemaJson.trim()) {
+
+    let queryParamMap: Record<string, string> | undefined;
+    if (newApi.queryParamMapJson.trim()) {
       try {
-        parseJsonObjectInput(newApi.schemaJson, "Parameters schema");
-      } catch {
-        toast.error("Parameters schema must be a valid JSON object");
+        const parsedMap = parseJsonObjectInput(newApi.queryParamMapJson, "Query parameter map");
+        queryParamMap = Object.fromEntries(
+          Object.entries(parsedMap).map(([k, v]) => [k, String(v)])
+        );
+      } catch (err: any) {
+        toast.error(err?.message || "Query parameter map must be a valid JSON object");
         return;
       }
     }
+
     const id = "api_" + Date.now();
+    let secretConfigured = false;
+    let secretHint: string | undefined;
+
+    if (newApi.apiKeyLocation !== "none" && newApi.apiKeyValue.trim()) {
+      const keyName = newApi.apiKeyHeaderName.trim();
+      if (newApi.apiKeyLocation === "query" && !keyName) {
+        toast.error("Specify the query parameter name for the Hidden API Key.");
+        return;
+      }
+      try {
+        const secretRes = await fetch("/api/tools/secrets", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          ...(typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+            ? { signal: AbortSignal.timeout(5000) }
+            : {}),
+          body: JSON.stringify({
+            toolId: id,
+            headerName: newApi.apiKeyLocation === "header" ? keyName || "Authorization" : "",
+            queryParamName: newApi.apiKeyLocation === "query" ? keyName : undefined,
+            secretValue: newApi.apiKeyValue,
+          }),
+        });
+        if (!secretRes.ok) {
+          const errRaw = await readBoundedResponseText(secretRes, 16_000).catch(() => "");
+          let errMsg = "Failed to store hidden API key securely on server.";
+          try {
+            const parsedErr = errRaw ? JSON.parse(errRaw) : null;
+            if (parsedErr?.error) errMsg = parsedErr.error;
+          } catch {}
+          toast.error(errMsg);
+          return;
+        }
+        const secretDataRaw = await readBoundedResponseText(secretRes, 16_000).catch(() => "");
+        const secretData = secretDataRaw ? JSON.parse(secretDataRaw) : null;
+        secretConfigured = Boolean(secretData?.configured ?? true);
+        secretHint = typeof secretData?.hint === "string" ? secretData.hint : "••••";
+        if (isMountedRef.current) {
+          setSecretStatusMap((prev) => ({
+            ...prev,
+            [id]: {
+              configured: true,
+              headerName: newApi.apiKeyLocation === "header" ? keyName || "Authorization" : "",
+              queryParamName: newApi.apiKeyLocation === "query" ? keyName : undefined,
+              hint: secretHint,
+            },
+          }));
+        }
+      } catch (err: any) {
+        toast.error(err?.message || "Failed to store hidden API key on server.");
+        return;
+      }
+    }
+
     const newAddon = {
       id,
-      name: newApi.name.replace(/[^a-zA-Z0-9_]/g, '_'),
+      name: newApi.name.replace(/[^a-zA-Z0-9_]/g, "_"),
       description: newApi.description,
       url: newApi.url.trim(),
       method: newApi.method,
-      apiKeyHeaderName: newApi.apiKeyHeaderName,
-      apiKeyValue: newApi.apiKeyValue,
+      apiKeyHeaderName: newApi.apiKeyLocation !== "none" ? newApi.apiKeyHeaderName.trim() : "",
       apiKeyLocation: newApi.apiKeyLocation,
+      ...(queryParamMap ? { queryParamMap } : {}),
+      ...(newApi.bodyTemplate.trim() ? { bodyTemplate: newApi.bodyTemplate } : {}),
+      ...(secretConfigured ? { secretConfigured: true, secretHint } : {}),
       schemaJson: newApi.schemaJson,
       isEnabled: true,
     };
@@ -137,10 +289,14 @@ export function SettingsIntegrationsSection({
       customApiAddons: [...(appSettings.customApiAddons || []), newAddon],
     });
     setNewApi({
+      mode: "http",
       name: "",
       description: "",
       url: "",
       method: "GET",
+      queryParamMapJson: "",
+      bodyTemplate: "",
+      handlerCode: 'const q = String(args?.query || "").trim();\nreturn { result: q.toUpperCase(), length: q.length };',
       apiKeyHeaderName: "",
       apiKeyValue: "",
       apiKeyLocation: "none",
@@ -152,10 +308,50 @@ export function SettingsIntegrationsSection({
         required: ["query"]
       }, null, 2),
     });
-    toast.success("Saved custom REST API add-on!");
+    toast.success(
+      secretConfigured
+        ? "Saved executable HTTP function (API key stored encrypted/0600 server-side)!"
+        : "Saved executable HTTP function!"
+    );
+  };
+
+  const handleRemoveApiSecret = async (id: string) => {
+    try {
+      await fetch(`/api/tools/secrets/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+        ...(typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+          ? { signal: AbortSignal.timeout(5000) }
+          : {}),
+      }).then((r) => r.body?.cancel?.().catch(() => {}));
+    } catch {}
+    setSecretStatusMap((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    setAppSettings({
+      ...appSettings,
+      customApiAddons: (appSettings.customApiAddons || []).map((a: any) =>
+        a.id === id ? { ...a, secretConfigured: undefined, secretHint: undefined } : a
+      ),
+    });
+    toast.success("Removed server-side API secret.");
   };
 
   const handleRemoveApi = (id: string) => {
+    void fetch(`/api/tools/secrets/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      ...(typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+        ? { signal: AbortSignal.timeout(5000) }
+        : {}),
+    })
+      .then((r) => r.body?.cancel?.().catch(() => {}))
+      .catch(() => {});
+    setSecretStatusMap((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
     setAppSettings({
       ...appSettings,
       customApiAddons: (appSettings.customApiAddons || []).filter((a: any) => a.id !== id),
@@ -163,7 +359,7 @@ export function SettingsIntegrationsSection({
     if (selectedTestApiId === id) {
       setSelectedTestApiId("");
     }
-    toast.success("Removed custom REST API add-on.");
+    toast.success("Removed executable function add-on.");
   };
 
   const handleToggleApi = (id: string, isEnabled: boolean) => {
@@ -395,18 +591,56 @@ export function SettingsIntegrationsSection({
 
     try {
       const parsedArgs = parseJsonObjectInput(testApiArgs, "Arguments");
-      const prepared = prepareCustomApiRequest(matchedAddon, parsedArgs);
-      const fetchOptions: RequestInit = {
-        method: prepared.method,
-        headers: prepared.headers,
-        signal: controller.signal,
-        ...(prepared.body !== undefined ? { body: prepared.body } : {}),
-      };
+      const isLocalJsHandler =
+        !String(matchedAddon.url || "").trim() &&
+        typeof matchedAddon.handlerCode === "string" &&
+        matchedAddon.handlerCode.trim().length > 0;
+
+      if (isLocalJsHandler) {
+        const startTime = Date.now();
+        const execRes = executeSandboxedJavaScript(matchedAddon.handlerCode, parsedArgs);
+        const latency = Date.now() - startTime;
+        if (!isMountedRef.current) return;
+        if (execRes.exitCode !== 0) {
+          throw new Error(execRes.stderr.trim() || "Sandboxed JavaScript handler failed");
+        }
+        let parsedBody: any = execRes.stdout;
+        if (execRes.stdout.trim()) {
+          try {
+            parsedBody = JSON.parse(execRes.stdout.trim());
+          } catch {
+            parsedBody = execRes.stdout;
+          }
+        }
+        setTestApiResult({
+          status: 200,
+          statusText: "OK (Sandboxed JS)",
+          latencyMs: latency,
+          headers: {},
+          body: parsedBody,
+        });
+        toast.success("Sandboxed JavaScript handler executed successfully!");
+        return;
+      }
 
       const startTime = Date.now();
-      const res = await fetch(prepared.url, fetchOptions);
+      const res = await fetch("/api/tools/execute", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          toolId: matchedAddon.id,
+          url: matchedAddon.url,
+          method: matchedAddon.method || "GET",
+          ...(matchedAddon.queryParamMap ? { queryParamMap: matchedAddon.queryParamMap } : {}),
+          ...(matchedAddon.bodyTemplate ? { bodyTemplate: matchedAddon.bodyTemplate } : {}),
+          args: parsedArgs,
+        }),
+      });
       const latency = Date.now() - startTime;
-      const textData = await readBoundedResponseText(res, 512_000, "\n...[truncated at 512 KB]");
+      const rawProxy = await readBoundedResponseText(res, 512_000, "\n...[truncated at 512 KB]");
+      const proxyPayload = rawProxy ? JSON.parse(rawProxy) : null;
+      const textData = typeof proxyPayload?.resultText === "string" ? proxyPayload.resultText : rawProxy;
       let parsedBody: any = textData;
       if (textData) {
         try {
@@ -417,14 +651,27 @@ export function SettingsIntegrationsSection({
       }
 
       if (!isMountedRef.current) return;
+      if (!proxyPayload?.ok) {
+        setTestApiError(proxyPayload?.error || `HTTP ${proxyPayload?.status || res.status}`);
+        setTestApiResult({
+          status: proxyPayload?.status || res.status,
+          statusText: proxyPayload?.statusText || res.statusText,
+          latencyMs: latency,
+          headers: {},
+          body: parsedBody,
+        });
+        toast.error("Request failed: " + (proxyPayload?.error || `HTTP ${res.status}`));
+        return;
+      }
+
       setTestApiResult({
-        status: res.status,
-        statusText: res.statusText,
+        status: proxyPayload.status || res.status,
+        statusText: proxyPayload.statusText || res.statusText,
         latencyMs: latency,
         headers: Object.fromEntries(res.headers.entries()),
-        body: parsedBody
+        body: parsedBody,
       });
-      toast.success("Request executed successfully!");
+      toast.success("Request executed via server proxy!");
     } catch (err: any) {
       if (!isMountedRef.current) return;
       const msg = err?.name === "AbortError" ? "Request timed out after 15s" : err?.message || "Request failed";
@@ -525,9 +772,9 @@ export function SettingsIntegrationsSection({
     (appSettings.mcpServers || []).some((s: any) => s.isEnabled) ||
     params.googleSearch ||
     isAgenticMode ||
-    params.enablePython !== false ||
-    params.enableWorkspace !== false ||
-    params.enableUrlReader !== false ||
+    params.enablePython === true ||
+    params.enableWorkspace === true ||
+    params.enableUrlReader === true ||
     params.enableHtmlWidget === true ||
     params.enableWorkspaceDocs === true ||
     params.enableGraphing !== false;
@@ -535,16 +782,16 @@ export function SettingsIntegrationsSection({
   const activeWidgetCount = [
     params.googleSearch,
     isAgenticMode,
-    params.enablePython !== false,
-    params.enableWorkspace !== false,
-    params.enableUrlReader !== false,
+    params.enablePython === true,
+    params.enableWorkspace === true,
+    params.enableUrlReader === true,
     params.enableHtmlWidget === true,
     params.enableWorkspaceDocs === true,
     params.enableGraphing !== false,
   ].filter(Boolean).length;
 
   return (
-    <div id="settings-sec-integrations" className="space-y-5 pt-1 pb-8 scroll-mt-14 transition-all duration-300">
+    <div className="space-y-5 pt-1 pb-8 transition-all duration-300">
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-muted/20 p-4 rounded-xl border border-border/50">
         <div className="flex items-start gap-3">
           <div className="w-8 h-8 rounded-lg bg-primary/10 border border-primary/20 flex items-center justify-center shrink-0 mt-0.5">
@@ -661,7 +908,7 @@ export function SettingsIntegrationsSection({
               </div>
               <Switch
                 aria-label="Toggle Python Sandbox"
-                checked={params.enablePython !== false}
+                checked={params.enablePython === true}
                 onCheckedChange={(v) => handleParamChange("enablePython", v)}
               />
             </div>
@@ -677,13 +924,13 @@ export function SettingsIntegrationsSection({
                     Sandbox Workspace
                   </div>
                   <div className="text-xs text-muted-foreground leading-relaxed">
-                    Local in-browser Node.js sandbox filesystem utilizing WebContainers.
+                    Browser shell &amp; files (wasmsh / WebContainers).
                   </div>
                 </div>
               </div>
               <Switch
                 aria-label="Toggle Sandbox Workspace"
-                checked={params.enableWorkspace !== false}
+                checked={params.enableWorkspace === true}
                 onCheckedChange={(v) => handleParamChange("enableWorkspace", v)}
               />
             </div>
@@ -705,7 +952,7 @@ export function SettingsIntegrationsSection({
               </div>
               <Switch
                 aria-label="Toggle Web Reader & Scraper"
-                checked={params.enableUrlReader !== false}
+                checked={params.enableUrlReader === true}
                 onCheckedChange={(v) => handleParamChange("enableUrlReader", v)}
               />
             </div>
@@ -781,7 +1028,7 @@ export function SettingsIntegrationsSection({
         )}
       </div>
 
-      {/* --- SECTION 2: CUSTOM REST / HTTP API ADD-ONS --- */}
+      {/* --- SECTION 2: EXECUTABLE FUNCTIONS (CUSTOM HTTP APIS & SANDBOXED JS) --- */}
       <div className="bg-muted/15 rounded-xl border border-border/50 overflow-hidden shadow-2xs">
         <button
           type="button"
@@ -792,7 +1039,7 @@ export function SettingsIntegrationsSection({
             <span className="w-7 h-7 rounded-lg bg-blue-500/10 border border-blue-500/20 flex items-center justify-center shrink-0">
               <Globe className="w-3.5 h-3.5 text-blue-500 dark:text-blue-400" />
             </span>
-            <span className="text-[13px] font-semibold text-foreground">Custom REST/HTTP API Add-ons</span>
+            <span className="text-[13px] font-semibold text-foreground">Executable Functions (HTTP &amp; Sandboxed JS)</span>
             <span className="text-[11px] font-mono tabular-nums px-2 py-0.5 rounded-md bg-background/70 border border-border/50 text-muted-foreground font-medium">
               {(appSettings.customApiAddons || []).length} saved
             </span>
@@ -802,42 +1049,69 @@ export function SettingsIntegrationsSection({
 
         {!customApiCollapsed && (
           <div className="p-4 border-t border-border/50 bg-background/40 space-y-4">
-            {/* Saved APIs List */}
+            {/* Saved Executable Functions List */}
             {(appSettings.customApiAddons || []).length > 0 && (
               <div className="space-y-2 mb-4">
-                {(appSettings.customApiAddons || []).map((addon: any) => (
-                  <div key={addon.id} className="flex items-center justify-between p-2.5 rounded-lg border border-border/40 bg-background text-[13px]">
-                    <div className="space-y-0.5 truncate pr-3">
-                      <div className="flex items-center gap-1.5 font-medium text-foreground">
-                        <span className="text-blue-600 dark:text-blue-400 text-[11px] font-mono uppercase font-semibold">
-                          {addon.method}
-                        </span>
-                        <span>{addon.name}</span>
+                {(appSettings.customApiAddons || []).map((addon: any) => {
+                  const isLocalJs = !String(addon.url || "").trim() && Boolean(addon.handlerCode);
+                  const liveStatus = secretStatusMap[addon.id];
+                  const hasSecret = Boolean(liveStatus?.configured || addon.secretConfigured);
+                  const secretHint = liveStatus?.hint || addon.secretHint || "••••";
+                  return (
+                    <div key={addon.id} className="flex items-center justify-between p-2.5 rounded-lg border border-border/40 bg-background text-[13px] gap-2">
+                      <div className="space-y-0.5 min-w-0 flex-1 pr-2">
+                        <div className="flex items-center gap-1.5 font-medium text-foreground flex-wrap">
+                          <span className={cn(
+                            "text-[11px] font-mono uppercase font-semibold",
+                            isLocalJs ? "text-violet-600 dark:text-violet-400" : "text-blue-600 dark:text-blue-400"
+                          )}>
+                            {isLocalJs ? "JS" : addon.method}
+                          </span>
+                          <span>{addon.name}</span>
+                          {hasSecret && (
+                            <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/25 text-emerald-700 dark:text-emerald-300">
+                              Secret configured ({secretHint})
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-xs text-muted-foreground truncate">
+                          {isLocalJs ? "Sandboxed local JavaScript handler" : addon.url}
+                        </div>
+                        {addon.description && (
+                          <div className="text-[11px] text-muted-foreground/80 italic line-clamp-1">{addon.description}</div>
+                        )}
                       </div>
-                      <div className="text-xs text-muted-foreground truncate">{addon.url}</div>
-                      {addon.description && (
-                        <div className="text-[11px] text-muted-foreground/80 italic line-clamp-1">{addon.description}</div>
-                      )}
+                      <div className="flex items-center gap-2 shrink-0">
+                        {hasSecret && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="xs"
+                            onClick={() => void handleRemoveApiSecret(addon.id)}
+                            className="h-7 px-2 text-[11px] text-muted-foreground hover:text-destructive cursor-pointer"
+                          >
+                            Remove Secret
+                          </Button>
+                        )}
+                        <Switch
+                          aria-label={`Enable API add-on ${addon.name}`}
+                          checked={!!addon.isEnabled}
+                          onCheckedChange={(c) => handleToggleApi(addon.id, c)}
+                        />
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          aria-label={`Delete API add-on ${addon.name}`}
+                          onClick={() => handleRemoveApi(addon.id)}
+                          className="h-8 w-8 text-muted-foreground hover:text-destructive hover:bg-destructive/10"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </Button>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-3 shrink-0">
-                      <Switch
-                        aria-label={`Enable API add-on ${addon.name}`}
-                        checked={!!addon.isEnabled}
-                        onCheckedChange={(c) => handleToggleApi(addon.id, c)}
-                      />
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon"
-                        aria-label={`Delete API add-on ${addon.name}`}
-                        onClick={() => handleRemoveApi(addon.id)}
-                        className="h-8 w-8 text-muted-foreground hover:text-destructive hover:bg-destructive/10"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </Button>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
 
@@ -846,34 +1120,34 @@ export function SettingsIntegrationsSection({
               <div className="p-3 bg-muted/30 rounded-xl border border-border/50 space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-foreground flex items-center gap-1.5 tracking-tight">
-                    <Terminal className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" /> API Diagnostic Console
+                    <Terminal className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" /> Function Diagnostic Console
                   </span>
-                  <span className="text-[11px] text-muted-foreground">Verify REST connections</span>
+                  <span className="text-[11px] text-muted-foreground">Verify proxied HTTP &amp; JS handlers</span>
                 </div>
 
                 <div className="grid grid-cols-2 gap-2">
                   <div className="space-y-1">
-                    <Label className="text-[11px] text-muted-foreground">Select API</Label>
+                    <Label className="text-[11px] text-muted-foreground">Select Function</Label>
                     <Select
                       value={selectedTestApiId}
                       onValueChange={(val) => setSelectedTestApiId(val)}
                     >
                       <SelectTrigger className="w-full bg-background/60 border-border/50 hover:border-border text-xs h-7 rounded-lg focus-visible:ring-0 focus-visible:border-primary/50">
-                        <SelectValue placeholder="Select API to test">
+                        <SelectValue placeholder="Select function to test">
                           {(() => {
                             const matched = (appSettings.customApiAddons || []).find(
                               (a: any) => a.id === selectedTestApiId
                             );
                             return matched
-                              ? `${matched.name} (${matched.method})`
-                              : "Select API to test";
+                              ? `${matched.name} (${!matched.url && matched.handlerCode ? "JS" : matched.method})`
+                              : "Select function to test";
                           })()}
                         </SelectValue>
                       </SelectTrigger>
                       <SelectContent className="max-h-[220px]" side="bottom">
                         {(appSettings.customApiAddons || []).map((addon: any) => (
                           <SelectItem key={addon.id} value={addon.id} className="text-xs">
-                            {addon.name} ({addon.method})
+                            {addon.name} ({!addon.url && addon.handlerCode ? "JS" : addon.method})
                           </SelectItem>
                         ))}
                       </SelectContent>
@@ -899,11 +1173,11 @@ export function SettingsIntegrationsSection({
                 >
                   {testApiLoading ? (
                     <>
-                      <RefreshCw className="w-3 h-3 animate-spin" /> Running test fetch...
+                      <RefreshCw className="w-3 h-3 animate-spin" /> Running test execution...
                     </>
                   ) : (
                     <>
-                      <Zap className="w-3 h-3 text-blue-600 dark:text-blue-400" /> Run Request Test
+                      <Zap className="w-3 h-3 text-blue-600 dark:text-blue-400" /> Run Function Test
                     </>
                   )}
                 </Button>
@@ -935,11 +1209,40 @@ export function SettingsIntegrationsSection({
               </div>
             )}
 
-            {/* Add New API Form */}
+            {/* Add New Executable Function Form */}
             <div className="space-y-3 border-t border-border/40 pt-4">
-              <div className="text-xs font-semibold text-foreground tracking-tight">
-                Add Custom API
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-xs font-semibold text-foreground tracking-tight">
+                  Add Executable Function
+                </div>
+                <div className="grid grid-cols-2 bg-muted/60 p-0.5 rounded-lg">
+                  <button
+                    type="button"
+                    onClick={() => setNewApi({ ...newApi, mode: "http" })}
+                    className={cn(
+                      "px-2.5 py-1 rounded-md text-[11px] font-medium cursor-pointer transition-all",
+                      newApi.mode === "http"
+                        ? "bg-background text-foreground shadow-xs"
+                        : "text-muted-foreground hover:text-foreground"
+                    )}
+                  >
+                    HTTP Endpoint
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewApi({ ...newApi, mode: "js" })}
+                    className={cn(
+                      "px-2.5 py-1 rounded-md text-[11px] font-medium cursor-pointer transition-all",
+                      newApi.mode === "js"
+                        ? "bg-background text-foreground shadow-xs"
+                        : "text-muted-foreground hover:text-foreground"
+                    )}
+                  >
+                    Sandboxed JS
+                  </button>
+                </div>
               </div>
+
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1">
                   <Label className="text-[11px] text-muted-foreground">Function Name (A-Z, 0-9, _)</Label>
@@ -950,12 +1253,13 @@ export function SettingsIntegrationsSection({
                     className="h-8 text-xs bg-background/70 border-border/60 focus-visible:ring-0 focus-visible:border-primary/60"
                   />
                 </div>
-                <div className="space-y-1">
-                  <Label className="text-[11px] text-muted-foreground">HTTP Method</Label>
-                  <Select
-                    value={newApi.method}
-                    onValueChange={(val) => setNewApi({ ...newApi, method: val as "GET" | "POST" })}
-                  >
+                {newApi.mode === "http" ? (
+                  <div className="space-y-1">
+                    <Label className="text-[11px] text-muted-foreground">HTTP Method</Label>
+                    <Select
+                      value={newApi.method}
+                      onValueChange={(val) => setNewApi({ ...newApi, method: val as "GET" | "POST" })}
+                    >
                       <SelectTrigger className="w-full bg-background/70 border-border/60 hover:border-border text-xs h-8 rounded-lg focus-visible:ring-0 focus-visible:border-primary/50">
                         <SelectValue placeholder="HTTP Method">
                           {newApi.method || "HTTP Method"}
@@ -967,98 +1271,151 @@ export function SettingsIntegrationsSection({
                       </SelectContent>
                     </Select>
                   </div>
-                </div>
+                ) : (
+                  <div className="space-y-1">
+                    <Label className="text-[11px] text-muted-foreground">Execution Runtime</Label>
+                    <div className="h-8 px-2.5 rounded-lg border border-border/50 bg-muted/30 text-[11px] text-muted-foreground flex items-center">
+                      Strict local JS sandbox (no network/DOM)
+                    </div>
+                  </div>
+                )}
+              </div>
 
-                <div className="space-y-1">
-                  <Label className="text-[11px] text-muted-foreground">Endpoint URL</Label>
-                  <Input
-                    value={newApi.url}
-                    onChange={(e) => setNewApi({ ...newApi, url: e.target.value })}
-                    placeholder="https://api.example.com/weather"
-                    className="h-8 text-xs bg-background/70 border-border/60 focus-visible:ring-0 focus-visible:border-primary/60"
-                  />
-                </div>
+              <div className="space-y-1">
+                <Label className="text-[11px] text-muted-foreground">Description (For the LLM planner)</Label>
+                <Input
+                  value={newApi.description}
+                  onChange={(e) => setNewApi({ ...newApi, description: e.target.value })}
+                  placeholder="Fetches live forecast data or computes structured results."
+                  className="h-8 text-xs bg-background/70 border-border/60 focus-visible:ring-0 focus-visible:border-primary/60"
+                />
+              </div>
 
-                <div className="space-y-1">
-                  <Label className="text-[11px] text-muted-foreground">Description (For the LLM planner)</Label>
-                  <Input
-                    value={newApi.description}
-                    onChange={(e) => setNewApi({ ...newApi, description: e.target.value })}
-                    placeholder="Fetches live forecast data for any location."
-                    className="h-8 text-xs bg-background/70 border-border/60 focus-visible:ring-0 focus-visible:border-primary/60"
-                  />
-                </div>
-
-                {/* API Auth Options */}
-                <div className="bg-muted/20 p-3 rounded-lg border border-border/50 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <Label className="text-[11px] font-medium text-foreground">API Authorization</Label>
-                    <Select
-                      value={newApi.apiKeyLocation}
-                      onValueChange={(val) => setNewApi({ ...newApi, apiKeyLocation: val as "header" | "query" | "none" })}
-                    >
-                      <SelectTrigger className="w-[180px] bg-background/70 border-border/60 hover:border-border text-xs h-7 rounded-lg focus-visible:ring-0 focus-visible:border-primary/50">
-                        <SelectValue placeholder="API Authorization">
-                          {newApi.apiKeyLocation === "header"
-                            ? "Send in Header"
-                            : newApi.apiKeyLocation === "query"
-                              ? "Send in Query Param"
-                              : "No Key (Open Access)"}
-                        </SelectValue>
-                      </SelectTrigger>
-                      <SelectContent className="max-h-[220px] w-auto min-w-[180px]" side="bottom" alignItemWithTrigger={false}>
-                        <SelectItem value="none" className="text-xs">No Key (Open Access)</SelectItem>
-                        <SelectItem value="header" className="text-xs">Send in Header</SelectItem>
-                        <SelectItem value="query" className="text-xs">Send in Query Param</SelectItem>
-                      </SelectContent>
-                    </Select>
+              {newApi.mode === "http" ? (
+                <>
+                  <div className="space-y-1">
+                    <Label className="text-[11px] text-muted-foreground">Endpoint URL</Label>
+                    <Input
+                      value={newApi.url}
+                      onChange={(e) => setNewApi({ ...newApi, url: e.target.value })}
+                      placeholder="https://api.example.com/weather"
+                      className="h-8 text-xs bg-background/70 border-border/60 focus-visible:ring-0 focus-visible:border-primary/60"
+                    />
                   </div>
 
-                  {newApi.apiKeyLocation !== "none" && (
-                    <div className="grid grid-cols-2 gap-2 pt-2 border-t border-border/40">
-                      <div className="space-y-1">
-                        <Label className="text-[11px] text-muted-foreground">Header / Query Parameter Name</Label>
-                        <Input
-                          value={newApi.apiKeyHeaderName}
-                          onChange={(e) => setNewApi({ ...newApi, apiKeyHeaderName: e.target.value })}
-                          placeholder={newApi.apiKeyLocation === "header" ? "Authorization" : "api_key"}
-                          className="h-7 text-xs bg-background/70 border-border/60 focus-visible:ring-0 focus-visible:border-primary/60"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <Label className="text-[11px] text-muted-foreground">Secret Key / Value</Label>
-                        <Input
-                          type="password"
-                          value={newApi.apiKeyValue}
-                          onChange={(e) => setNewApi({ ...newApi, apiKeyValue: e.target.value })}
-                          placeholder="Bearer key... or actual token"
-                          className="h-7 text-xs bg-background/70 border-border/60 focus-visible:ring-0 focus-visible:border-primary/60"
-                        />
-                      </div>
+                  {/* Query Param Mapping & Body Template */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div className="space-y-1">
+                      <Label className="text-[11px] text-muted-foreground">Query Param Map (optional JSON)</Label>
+                      <Input
+                        value={newApi.queryParamMapJson}
+                        onChange={(e) => setNewApi({ ...newApi, queryParamMapJson: e.target.value })}
+                        placeholder='{"q": "query"}'
+                        className="h-8 text-xs font-mono bg-background/70 border-border/60 focus-visible:ring-0 focus-visible:border-primary/60"
+                      />
                     </div>
-                  )}
-                </div>
+                    <div className="space-y-1">
+                      <Label className="text-[11px] text-muted-foreground">POST Body Template (optional)</Label>
+                      <Input
+                        value={newApi.bodyTemplate}
+                        onChange={(e) => setNewApi({ ...newApi, bodyTemplate: e.target.value })}
+                        placeholder='{"search": "{{query}}"}'
+                        className="h-8 text-xs font-mono bg-background/70 border-border/60 focus-visible:ring-0 focus-visible:border-primary/60"
+                      />
+                    </div>
+                  </div>
 
-                {/* JSON Tool Schema */}
+                  {/* API Auth Options (Stored Server-Side Only) */}
+                  <div className="bg-muted/20 p-3 rounded-lg border border-border/50 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <Label className="text-[11px] font-medium text-foreground">Server-Side Hidden API Key</Label>
+                        <p className="text-[11px] text-muted-foreground">
+                          Write-only secret stored on server (.uaw-tool-secrets.json), never saved in browser storage or prompts.
+                        </p>
+                      </div>
+                      <Select
+                        value={newApi.apiKeyLocation}
+                        onValueChange={(val) => setNewApi({ ...newApi, apiKeyLocation: val as "header" | "query" | "none" })}
+                      >
+                        <SelectTrigger className="w-[180px] bg-background/70 border-border/60 hover:border-border text-xs h-7 rounded-lg focus-visible:ring-0 focus-visible:border-primary/50 shrink-0">
+                          <SelectValue placeholder="API Authorization">
+                            {newApi.apiKeyLocation === "header"
+                              ? "Send in Header"
+                              : newApi.apiKeyLocation === "query"
+                                ? "Send in Query Param"
+                                : "No Key (Open Access)"}
+                          </SelectValue>
+                        </SelectTrigger>
+                        <SelectContent className="max-h-[220px] w-auto min-w-[180px]" side="bottom" alignItemWithTrigger={false}>
+                          <SelectItem value="none" className="text-xs">No Key (Open Access)</SelectItem>
+                          <SelectItem value="header" className="text-xs">Send in Header</SelectItem>
+                          <SelectItem value="query" className="text-xs">Send in Query Param</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+
+                    {newApi.apiKeyLocation !== "none" && (
+                      <div className="grid grid-cols-2 gap-2 pt-2 border-t border-border/40">
+                        <div className="space-y-1">
+                          <Label className="text-[11px] text-muted-foreground">Header / Query Parameter Name</Label>
+                          <Input
+                            value={newApi.apiKeyHeaderName}
+                            onChange={(e) => setNewApi({ ...newApi, apiKeyHeaderName: e.target.value })}
+                            placeholder={newApi.apiKeyLocation === "header" ? "Authorization" : "api_key"}
+                            className="h-7 text-xs bg-background/70 border-border/60 focus-visible:ring-0 focus-visible:border-primary/60"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <Label className="text-[11px] text-muted-foreground">Hidden API Key (Write-only)</Label>
+                          <Input
+                            type="password"
+                            autoComplete="new-password"
+                            value={newApi.apiKeyValue}
+                            onChange={(e) => setNewApi({ ...newApi, apiKeyValue: e.target.value })}
+                            placeholder="Bearer ... or secret token"
+                            className="h-7 text-xs bg-background/70 border-border/60 focus-visible:ring-0 focus-visible:border-primary/60"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </>
+              ) : (
                 <div className="space-y-1">
-                  <Label className="text-[11px] text-muted-foreground flex justify-between">
-                    <span>Function Parameters Schema (JSON Schema)</span>
-                  </Label>
+                  <Label className="text-[11px] text-muted-foreground">Sandboxed JavaScript Handler (receives &quot;args&quot;)</Label>
                   <Textarea
-                    value={newApi.schemaJson}
-                    onChange={(e) => setNewApi({ ...newApi, schemaJson: e.target.value })}
-                    placeholder="JSON Schema representing accepted arguments"
+                    value={newApi.handlerCode}
+                    onChange={(e) => setNewApi({ ...newApi, handlerCode: e.target.value })}
+                    placeholder="return { sum: Number(args.a || 0) + Number(args.b || 0) };"
                     className="font-mono text-[11px] h-24 bg-background/70 border-border/60 focus-visible:ring-0 focus-visible:border-primary/60"
                   />
                 </div>
+              )}
+
+              {/* JSON Tool Schema */}
+              <div className="space-y-1">
+                <Label className="text-[11px] text-muted-foreground flex justify-between">
+                  <span>Function Parameters Schema (OpenAPI 3.0.3 JSON Schema)</span>
+                </Label>
+                <Textarea
+                  value={newApi.schemaJson}
+                  onChange={(e) => setNewApi({ ...newApi, schemaJson: e.target.value })}
+                  placeholder="JSON Schema representing accepted arguments"
+                  className="font-mono text-[11px] h-24 bg-background/70 border-border/60 focus-visible:ring-0 focus-visible:border-primary/60"
+                />
+              </div>
 
               <Button
                 type="button"
-                onClick={handleAddApi}
-                disabled={!newApi.name || !newApi.url}
+                onClick={() => void handleAddApi()}
+                disabled={
+                  !newApi.name ||
+                  (newApi.mode === "http" ? !newApi.url.trim() : !newApi.handlerCode.trim())
+                }
                 className="w-full h-8 text-xs bg-primary/10 hover:bg-primary/20 text-foreground border border-primary/25 flex items-center justify-center gap-1 cursor-pointer"
               >
-                <Plus className="w-3.5 h-3.5 text-primary" /> Save &amp; Enable API Add-on
+                <Plus className="w-3.5 h-3.5 text-primary" /> Save &amp; Enable Executable Function
               </Button>
             </div>
           </div>

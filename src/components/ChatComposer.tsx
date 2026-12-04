@@ -59,6 +59,7 @@ import type * as db from "@/lib/db";
 import { cn } from "@/lib/utils";
 import {
   calculateDetailedContextBudget,
+  computeMentionSuggestions,
   formatContextBudgetSummary,
   hasPromptMathSegments,
   PROMPT_DOMAIN_LABELS,
@@ -160,6 +161,7 @@ export interface ChatComposerProps {
       }[]
     >
   >;
+  onOpenKnowledgeHub?: () => void;
 }
 
 export const ChatComposer: React.FC<ChatComposerProps> = memo(({
@@ -217,6 +219,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = memo(({
   indexedChunkCount = 0,
   promptQueue,
   setPromptQueue,
+  onOpenKnowledgeHub,
 }) => {
   const matchSlash =
     !appSettings.simplePlugAndPlayMode && input.match(/(?:^|\s)\/(\w*)$/);
@@ -353,40 +356,17 @@ export const ChatComposer: React.FC<ChatComposerProps> = memo(({
     [sessions, currentSessionId]
   );
 
-  const mentionSuggestions = useMemo(() => {
-    if (mentionSearch === null) return null;
-    const filteredKnowledge = knowledge
-      .filter((k) => k.subject.toLowerCase().includes(mentionSearch))
-      .slice(0, 4);
-
-    const matchDraft =
-      ("draft".includes(mentionSearch) || "document".includes(mentionSearch)) &&
-      draftContent.trim().length > 0;
-
-    const matchProject = Boolean(
-      activeProjectObj &&
-        ("project".includes(mentionSearch) ||
-          activeProjectObj.name.toLowerCase().includes(mentionSearch))
-    );
-
-    const filteredSessions = otherSessions
-      .filter((s) => s.title.toLowerCase().includes(mentionSearch))
-      .slice(0, 3);
-
-    const hasAny =
-      filteredKnowledge.length > 0 ||
-      matchDraft ||
-      matchProject ||
-      filteredSessions.length > 0;
-    if (!hasAny) return null;
-
-    return {
-      filteredKnowledge,
-      matchDraft,
-      matchProject,
-      filteredSessions,
-    };
-  }, [mentionSearch, knowledge, draftContent, activeProjectObj, otherSessions]);
+  const mentionSuggestions = useMemo(
+    () =>
+      computeMentionSuggestions({
+        mentionSearch,
+        knowledge,
+        draftContent,
+        activeProjectObj,
+        otherSessions,
+      }),
+    [mentionSearch, knowledge, draftContent, activeProjectObj, otherSessions]
+  );
 
   const handlePromptValueChange = useCallback(
     (val: string) => {
@@ -565,8 +545,8 @@ export const ChatComposer: React.FC<ChatComposerProps> = memo(({
                   <button
                     type="button"
                     id={`edit-attachment-${idx}`}
+                    aria-label={`Inspect or edit ${file.name}`}
                     onClick={() => setEditingAttachmentIdx(idx)}
-                    title="Inspect or edit text (supports Find & Replace)"
                     className="flex items-center gap-1.5 min-w-0 text-left hover:text-primary transition-colors cursor-pointer"
                   >
                     <FileText className="w-3.5 h-3.5 text-primary shrink-0" />
@@ -659,7 +639,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = memo(({
                     <span>Workspace Context Mentions</span>
                   </div>
                   <span className="text-[11px] font-mono text-muted-foreground/75">
-                    Select to attach
+                    {mentionSuggestions.hasAny ? "Select to attach" : "No matches"}
                   </span>
                 </div>
                 <div
@@ -670,6 +650,33 @@ export const ChatComposer: React.FC<ChatComposerProps> = memo(({
                       : "max-h-[min(16rem,45vh)]"
                   )}
                 >
+                  {!mentionSuggestions.hasAny && (
+                    <div className="px-2.5 py-2.5 rounded-lg bg-muted/25 border border-dashed border-border/50 space-y-2">
+                      <p className="text-xs font-medium text-foreground/90">
+                        {mentionSearch
+                          ? `No workspace mentions matching "@${mentionSearch}"`
+                          : "No workspace context available yet"}
+                      </p>
+                      <p className="text-[11px] text-muted-foreground leading-relaxed">
+                        Add notes in Knowledge Hub, start a document draft, or open another chat to attach context with <code className="font-mono text-foreground/80">@</code>.
+                      </p>
+                      {onOpenKnowledgeHub && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setInput((prev) => prev.replace(/((?:^|\s))@\w*$/, "$1"));
+                            setMentionSearch(null);
+                            onOpenKnowledgeHub();
+                          }}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium bg-primary/10 hover:bg-primary/15 text-primary border border-primary/25 transition-colors cursor-pointer"
+                        >
+                          <Bookmark className="w-3 h-3 shrink-0" />
+                          <span>Add notes in Knowledge Hub</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+
                   {mentionSuggestions.matchDraft && (
                     <button
                       type="button"
@@ -1043,7 +1050,6 @@ export const ChatComposer: React.FC<ChatComposerProps> = memo(({
                       toast.success("Style cleared");
                     }}
                     className="text-[11px] text-muted-foreground hover:text-destructive flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-muted/60 transition-colors cursor-pointer"
-                    title="Clear active style"
                   >
                     <RotateCcw className="w-2.5 h-2.5" />
                     <span>Clear</span>
@@ -1343,34 +1349,27 @@ export const ChatComposer: React.FC<ChatComposerProps> = memo(({
             )}
 
             {!appSettings.simplePlugAndPlayMode && (
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <button
-                      type="button"
-                      aria-label="Response style options"
-                      onClick={() => setPromptionsOpen((prev) => !prev)}
-                      className={cn(
-                        "h-8 px-2 text-muted-foreground hover:text-foreground hover:bg-muted/80 rounded-lg shrink-0 cursor-pointer flex items-center gap-1.5 transition-colors",
-                        promptionsOpen || params.steeringPrompt
-                          ? "bg-amber-500/10 text-amber-600 dark:text-amber-400 hover:bg-amber-500/15"
-                          : ""
-                      )}
-                    >
-                      <Sliders className="w-4 h-4" />
-                      <span className="text-[11px] font-medium hidden sm:inline">
-                        Style
-                      </span>
-                      {params.steeringPrompt && (
-                        <span className="text-[11px] font-mono text-amber-600 dark:text-amber-400">
-                          · On
-                        </span>
-                      )}
-                    </button>
-                  }
-                />
-                <TooltipContent>Response style</TooltipContent>
-              </Tooltip>
+              <button
+                type="button"
+                aria-label="Response style options"
+                onClick={() => setPromptionsOpen((prev) => !prev)}
+                className={cn(
+                  "h-8 px-2 text-muted-foreground hover:text-foreground hover:bg-muted/80 rounded-lg shrink-0 cursor-pointer flex items-center gap-1.5 transition-colors",
+                  promptionsOpen || params.steeringPrompt
+                    ? "bg-amber-500/10 text-amber-600 dark:text-amber-400 hover:bg-amber-500/15"
+                    : ""
+                )}
+              >
+                <Sliders className="w-4 h-4" />
+                <span className="text-[11px] font-medium hidden sm:inline">
+                  Style
+                </span>
+                {params.steeringPrompt && (
+                  <span className="text-[11px] font-mono text-amber-600 dark:text-amber-400">
+                    · On
+                  </span>
+                )}
+              </button>
             )}
           </div>
 
@@ -1523,7 +1522,6 @@ export const ChatComposer: React.FC<ChatComposerProps> = memo(({
                           ? "border-primary/40 bg-primary/10 text-primary hover:bg-primary/15"
                           : "border-border/60 text-muted-foreground hover:text-foreground hover:bg-muted/70"
                       )}
-                      title={`Thinking: ${getThinkingLevelLabel(params.thinking)}`}
                     >
                       <span>{getThinkingLevelLabel(params.thinking)}</span>
                     </button>

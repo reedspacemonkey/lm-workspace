@@ -1,4 +1,4 @@
-import { isSafeHttpUrl } from "../lib/serverSecurity";
+import { isSafeHttpUrl, stripSecretsFromCustomAddons } from "../lib/serverSecurity";
 import { readBoundedResponseText } from "../lib/utils";
 
 export const NON_GOOGLE_PROVIDERS: Record<string, string> = {
@@ -13,10 +13,16 @@ export interface CustomApiAddon {
   url: string;
   method: "GET" | "POST";
   apiKeyHeaderName?: string;
+  /** Transient legacy/form-only secret field — stripped before persistence and chat requests. */
   apiKeyValue?: string;
   apiKeyLocation: "header" | "query" | "none";
   schemaJson: string;
   isEnabled: boolean;
+  handlerCode?: string;
+  queryParamMap?: Record<string, string>;
+  bodyTemplate?: string;
+  secretConfigured?: boolean;
+  secretHint?: string;
 }
 
 export interface McpServer {
@@ -44,6 +50,8 @@ export interface GenerationParams {
   thinking?: string; // none, fast, low, medium, high
   googleSearch?: boolean;
   toolsJson?: string;
+  structuredOutputEnabled?: boolean;
+  responseSchemaJson?: string;
   frequencyPenalty?: number;
   presencePenalty?: number;
   seed?: number;
@@ -130,11 +138,20 @@ export function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+export interface StreamChatChunk {
+  text: string;
+  functionCalls?: any[];
+  usageMetadata?: any;
+  fallbackModel?: string;
+  primaryModel?: string;
+  notice?: string;
+}
+
 export async function* streamChat(
   messages: Message[],
   params: GenerationParams,
   signal?: AbortSignal
-): AsyncGenerator<{ text: string; functionCalls?: any[]; usageMetadata?: any }, void, unknown> {
+): AsyncGenerator<StreamChatChunk, void, unknown> {
   if (signal?.aborted) return;
   let activeModel = params.model || "";
   const provider = NON_GOOGLE_PROVIDERS[activeModel];
@@ -177,17 +194,20 @@ export async function* streamChat(
           top_k: params.topK,
           max_tokens: params.maxOutputTokens,
           stop: stopList.length > 0 ? stopList : undefined,
-            frequency_penalty: params.frequencyPenalty,
-            presence_penalty: params.presencePenalty,
-            min_p: params.minP ?? 0.05,
-            tfs_z: params.tfsZ ?? 1.0,
-            typical_p: params.typicalP ?? 1.0,
-            mirostat: params.mirostatMode ?? 0,
-            mirostat_tau: params.mirostatTau ?? 5.0,
-            mirostat_eta: params.mirostatEta ?? 0.1,
-            repeat_penalty: params.repeatPenalty ?? 1.1,
-          }),
-        });
+          frequency_penalty: params.frequencyPenalty,
+          presence_penalty: params.presencePenalty,
+          ...(typeof params.seed === "number" && Number.isFinite(params.seed)
+            ? { seed: Math.trunc(params.seed) }
+            : {}),
+          min_p: params.minP ?? 0.05,
+          tfs_z: params.tfsZ ?? 1.0,
+          typical_p: params.typicalP ?? 1.0,
+          mirostat: params.mirostatMode ?? 0,
+          mirostat_tau: params.mirostatTau ?? 5.0,
+          mirostat_eta: params.mirostatEta ?? 0.1,
+          repeat_penalty: params.repeatPenalty ?? 1.1,
+        }),
+      });
 
         if (!response.ok) {
           const errText = await readBoundedResponseText(response, 4096, "...").catch(() => "");
@@ -276,6 +296,13 @@ export async function* streamChat(
     );
   }
 
+  const safeParams: GenerationParams = Array.isArray(params.customApiAddons)
+    ? {
+        ...params,
+        customApiAddons: stripSecretsFromCustomAddons<CustomApiAddon>(params.customApiAddons),
+      }
+    : params;
+
   // Google Gemini Models: execute via server-side streaming API route
   try {
     const response = await fetch("/api/chat/stream", {
@@ -284,7 +311,7 @@ export async function* streamChat(
         "Content-Type": "application/json",
       },
       signal,
-      body: JSON.stringify({ messages, params }),
+      body: JSON.stringify({ messages, params: safeParams }),
     });
 
     if (!response.ok) {
@@ -346,6 +373,11 @@ export async function* streamChat(
               text: typeof parsed.text === "string" ? parsed.text : "",
               functionCalls: parsed.functionCalls,
               usageMetadata: parsed.usageMetadata,
+              fallbackModel:
+                typeof parsed.fallbackModel === "string" ? parsed.fallbackModel : undefined,
+              primaryModel:
+                typeof parsed.primaryModel === "string" ? parsed.primaryModel : undefined,
+              notice: typeof parsed.notice === "string" ? parsed.notice : undefined,
             };
           } catch (err: any) {
             if (err.message && !err.message.includes("JSON")) {

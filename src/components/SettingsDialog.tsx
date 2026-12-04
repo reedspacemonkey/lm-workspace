@@ -241,6 +241,10 @@ const SETTINGS_SECTIONS = [
       "geogebra",
       "desmos",
       "math",
+      "executable functions",
+      "secret",
+      "handler",
+      "openapi",
     ],
   },
   {
@@ -270,6 +274,8 @@ const SETTINGS_SECTIONS = [
 export interface SettingsDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  initialSectionId?: string | null;
+  onInitialSectionHandled?: () => void;
   appSettings: any;
   setAppSettings: (s: any) => void;
   settingsSearchQuery: string;
@@ -316,6 +322,8 @@ export interface SettingsDialogProps {
 export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   open,
   onOpenChange,
+  initialSectionId,
+  onInitialSectionHandled,
   appSettings,
   setAppSettings,
   settingsSearchQuery,
@@ -348,11 +356,14 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   downloadFolderAsZip,
   onResetSessionToolApprovals,
 }) => {
-  const [activeSectionId, setActiveSectionId] = useState<string>("ui");
+  const [activeSectionId, setActiveSectionId] = useState<string>(
+    initialSectionId || "ui"
+  );
   const [isScrolled, setIsScrolled] = useState<boolean>(false);
   const [isSearchExpanded, setIsSearchExpanded] = useState<boolean>(false);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const skipAutoSyncUntilRef = useRef<number>(0);
 
   const queryLower = settingsSearchQuery.trim().toLowerCase();
   const isSectionVisible = useCallback(
@@ -374,6 +385,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     if (!container) return;
     const nextScrolled = container.scrollTop > 18;
     setIsScrolled((prev) => (prev !== nextScrolled ? nextScrolled : prev));
+
+    if (Date.now() < skipAutoSyncUntilRef.current) return;
 
     const visibleSections = SETTINGS_SECTIONS.filter((sec) =>
       isSectionVisible(sec.id)
@@ -401,6 +414,44 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     setActiveSectionId((prev) => (prev !== currentId ? currentId : prev));
   }, [isSectionVisible]);
 
+  const pendingScrollSectionRef = useRef<string | null>(initialSectionId || null);
+
+  useEffect(() => {
+    if (initialSectionId) {
+      pendingScrollSectionRef.current = initialSectionId;
+      skipAutoSyncUntilRef.current = Date.now() + 800;
+      setActiveSectionId(initialSectionId);
+    }
+  }, [initialSectionId]);
+
+  const scrollToSettingsSection = useCallback((targetId: string) => {
+    const container = scrollContainerRef.current;
+    const el = document.getElementById(`settings-sec-${targetId}`);
+    if (!container || !el) return false;
+    const targetTop = Math.max(0, el.offsetTop - 52);
+    container.scrollTo({ top: targetTop, behavior: "auto" });
+    setActiveSectionId(targetId);
+    setIsScrolled(targetTop > 18);
+    return true;
+  }, []);
+
+  useEffect(() => {
+    const onScrollSection = (e: Event) => {
+      const sectionId = (e as CustomEvent<{ sectionId?: string }>).detail?.sectionId;
+      if (sectionId) {
+        pendingScrollSectionRef.current = sectionId;
+        skipAutoSyncUntilRef.current = Date.now() + 800;
+        setActiveSectionId(sectionId);
+        if (open) {
+          scrollToSettingsSection(sectionId);
+        }
+      }
+    };
+    window.addEventListener("workspace-scroll-settings-section", onScrollSection);
+    return () =>
+      window.removeEventListener("workspace-scroll-settings-section", onScrollSection);
+  }, [open, scrollToSettingsSection]);
+
   useEffect(() => {
     if (!open) {
       setIsScrolled(false);
@@ -408,8 +459,42 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       return;
     }
     const raf = requestAnimationFrame(() => updateScrollState());
-    return () => cancelAnimationFrame(raf);
-  }, [open, updateScrollState]);
+    const targetId = initialSectionId || pendingScrollSectionRef.current;
+    if (!targetId) {
+      return () => cancelAnimationFrame(raf);
+    }
+    skipAutoSyncUntilRef.current = Date.now() + 800;
+    setActiveSectionId(targetId);
+    let cancelled = false;
+    let attempt = 0;
+    let retryTimer: number | null = null;
+    const tryScrollTarget = () => {
+      if (cancelled) return;
+      const jumped = scrollToSettingsSection(targetId);
+      if (jumped) {
+        pendingScrollSectionRef.current = null;
+        // Re-apply once after lazy Suspense/dialog focus settles
+        window.setTimeout(() => {
+          if (!cancelled) {
+            scrollToSettingsSection(targetId);
+            onInitialSectionHandled?.();
+          }
+        }, 120);
+        return;
+      }
+      if (attempt < 20) {
+        attempt += 1;
+        retryTimer = window.setTimeout(tryScrollTarget, 40);
+      }
+    };
+    const initRaf = requestAnimationFrame(tryScrollTarget);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+      cancelAnimationFrame(initRaf);
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+    };
+  }, [open, initialSectionId, onInitialSectionHandled, scrollToSettingsSection, updateScrollState]);
 
   const isCollapsedSearch = isScrolled && !isSearchExpanded;
 
@@ -422,7 +507,14 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-[1060px] w-[92vw] h-[82vh] overflow-hidden flex flex-col p-0 border border-border/70 shadow-lg rounded-xl">
+      <DialogContent
+        initialFocus={
+          initialSectionId
+            ? () => document.getElementById(`settings-sec-${initialSectionId}`)
+            : undefined
+        }
+        className="max-w-[1060px] w-[92vw] h-[82vh] overflow-hidden flex flex-col p-0 border border-border/70 shadow-lg rounded-xl"
+      >
         <DialogHeader className="px-6 py-4 border-b border-border/50 bg-muted/10 shrink-0 flex flex-row items-center justify-between">
           <DialogTitle className="text-sm font-semibold tracking-tight flex items-center gap-2.5">
             <span className="w-6 h-6 rounded-md bg-primary/10 border border-primary/20 flex items-center justify-center">
@@ -1934,22 +2026,28 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 
             {/* API ADD-ONS & MCP TOOLS SECTION */}
             {isSectionVisible("integrations") && (
-              <Suspense
-                fallback={
-                  <div className="py-8 text-center text-xs text-muted-foreground">
-                    Loading Integrations...
-                  </div>
-                }
+              <div
+                id="settings-sec-integrations"
+                tabIndex={-1}
+                className="scroll-mt-14 outline-none"
               >
-                <SettingsIntegrationsSectionComp
-                  appSettings={appSettings}
-                  setAppSettings={setAppSettings}
-                  params={params}
-                  handleParamChange={handleParamChange}
-                  isAgenticMode={isAgenticMode}
-                  toggleAgenticMode={toggleAgenticMode}
-                />
-              </Suspense>
+                <Suspense
+                  fallback={
+                    <div className="py-8 text-center text-xs text-muted-foreground">
+                      Loading Integrations...
+                    </div>
+                  }
+                >
+                  <SettingsIntegrationsSectionComp
+                    appSettings={appSettings}
+                    setAppSettings={setAppSettings}
+                    params={params}
+                    handleParamChange={handleParamChange}
+                    isAgenticMode={isAgenticMode}
+                    toggleAgenticMode={toggleAgenticMode}
+                  />
+                </Suspense>
+              </div>
             )}
 
             {/* 5. DATA MANAGEMENT SECTION */}

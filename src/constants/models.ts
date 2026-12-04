@@ -179,10 +179,11 @@ export function getModelsForProvider(providerId: string): ModelDescriptor[] {
 
 export const MODEL_DETAILS: Record<
   string,
-  { context: string; bestFor: string; desc: string; tags: string[] }
+  { context: string; maxOutputTokens: number; bestFor: string; desc: string; tags: string[] }
 > = {
   "gemini-flash-latest": {
     context: "1,048,576",
+    maxOutputTokens: 65536,
     bestFor:
       "Everyday coding, multi-step agentic workflows, web crawling synthesis, and rapid reasoning.",
     desc: "Gemini 4 Hydrogen — default flagship Flash model balancing high intelligence, tool use, and low latency.",
@@ -190,6 +191,7 @@ export const MODEL_DETAILS: Record<
   },
   "gemini-pro-latest": {
     context: "2,097,152",
+    maxOutputTokens: 65536,
     bestFor:
       "Complex reasoning, architectural planning, mathematical proofs, and long-context analysis.",
     desc: "Gemini 4 Argon — high-capability reasoning model built for coding, math, STEM, and multi-turn planning.",
@@ -197,6 +199,7 @@ export const MODEL_DETAILS: Record<
   },
   "gemini-flash-lite-latest": {
     context: "1,048,576",
+    maxOutputTokens: 65536,
     bestFor:
       "High-throughput generation, ultra-low latency requests, summarization, and lightweight extraction.",
     desc: "Gemini 3.1 Flash Lite — lightweight multimodal model tuned for fast time-to-first-token and fallback resilience.",
@@ -204,6 +207,7 @@ export const MODEL_DETAILS: Record<
   },
   "gemini-4-carbon": {
     context: "2,097,152",
+    maxOutputTokens: 65536,
     bestFor:
       "Maximum-depth architectural design, root-cause debugging, scientific proofs, and security auditing.",
     desc: "Gemini 4 Carbon — deepest reasoning tier for hardest engineering and research tasks.",
@@ -212,24 +216,51 @@ export const MODEL_DETAILS: Record<
   // Local Llama.cpp
   "llamacpp-local": {
     context: "131,072",
+    maxOutputTokens: 32768,
     bestFor: "Private offline inference, custom GGUF models, and local OpenAI-compatible endpoints.",
     desc: "Local Llama.cpp Server — connects directly to your self-hosted llama-server or LM Studio /v1/chat/completions endpoint.",
     tags: ["Local", "Offline", "Llama.cpp"],
   },
 };
 
+export function getModelMaxOutputTokens(modelId?: string | null): number {
+  if (!modelId) return 65536;
+  const trimmed = modelId.trim();
+  const normalized =
+    trimmed === "gemini-4-hydrogen" || trimmed === "gemini-flash"
+      ? "gemini-flash-latest"
+      : trimmed === "gemini-4-argon" || trimmed === "gemini-pro"
+        ? "gemini-pro-latest"
+        : trimmed === "gemini-3.1-flash-lite" || trimmed === "gemini-flash-lite"
+          ? "gemini-flash-lite-latest"
+          : trimmed;
+  if (MODEL_DETAILS[normalized]?.maxOutputTokens) {
+    return MODEL_DETAILS[normalized].maxOutputTokens;
+  }
+  if (normalized.toLowerCase().startsWith("gemma")) {
+    return 32768;
+  }
+  return 65536;
+}
+
 export const DEFAULT_GENERATION_PARAMS: GenerationParams = {
   model: "gemini-flash-latest",
   thinking: "none",
   systemInstruction: "",
   googleSearch: false,
+  enablePython: false,
+  enableWorkspace: false,
+  enableUrlReader: false,
+  enableHtmlWidget: false,
   enableGraphing: true,
   enableWorkspaceDocs: false,
+  structuredOutputEnabled: false,
+  responseSchemaJson: "",
   toolsJson: "",
   temperature: 1,
   topP: 0.95,
   topK: 64,
-  maxOutputTokens: 8192,
+  maxOutputTokens: 65536,
   frequencyPenalty: 0,
   presencePenalty: 0,
   stopSequences: [],

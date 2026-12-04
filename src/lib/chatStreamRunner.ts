@@ -4,6 +4,7 @@
  */
 
 import type React from "react";
+import { toast } from "sonner";
 import { streamChat, type GenerationParams, type Message } from "../services/geminiService";
 import type * as db from "./db";
 import type { AppSettings } from "../constants/settings";
@@ -13,6 +14,7 @@ import {
   MAX_SELF_HEAL_ATTEMPTS,
   type RequestToolApprovalFn,
 } from "./toolExecutor";
+import { stripSecretsFromCustomAddons } from "./serverSecurity";
 import { vectorIndex } from "./vectorRAG";
 
 export interface StreamRunContext {
@@ -132,7 +134,7 @@ export async function runChatGeneration(ctx: StreamRunContext): Promise<void> {
     enableGraphing: Boolean(
       params.enableGraphing !== false && appSettings.permissionGraphingCanvas !== false
     ),
-    customApiAddons: appSettings.customApiAddons,
+    customApiAddons: stripSecretsFromCustomAddons(appSettings.customApiAddons),
     mcpServers: appSettings.mcpServers,
   };
 
@@ -187,6 +189,12 @@ export async function runChatGeneration(ctx: StreamRunContext): Promise<void> {
         try {
           for await (const chunk of stream) {
             if (abortController.signal.aborted) break;
+            if (chunk.notice) {
+              toast.info(chunk.notice);
+            }
+            if (chunk.fallbackModel) {
+              toast.warning(`Model quota fallback active: switched to ${chunk.fallbackModel}.`);
+            }
             if (chunk.text) {
               if (isSecondary) {
                 if (firstTokenTimeB === 0) firstTokenTimeB = Date.now();
@@ -293,6 +301,13 @@ export async function runChatGeneration(ctx: StreamRunContext): Promise<void> {
     try {
       for await (const chunk of stream) {
         if (abortController.signal.aborted) break;
+
+        if (chunk.notice) {
+          toast.info(chunk.notice);
+        }
+        if (chunk.fallbackModel) {
+          toast.warning(`Model quota fallback active: switched to ${chunk.fallbackModel}.`);
+        }
 
         if (chunk.functionCalls && chunk.functionCalls.length > 0) {
           hadFunctionCalls = true;

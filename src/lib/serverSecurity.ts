@@ -1183,3 +1183,291 @@ export function prepareCustomApiRequest(
   return { url: fetchUrl, method, headers, body };
 }
 
+export function stripSecretsFromCustomAddons<T extends Record<string, any>>(addons: unknown): T[] {
+  if (!Array.isArray(addons)) return [];
+  const clean: T[] = [];
+  for (const item of addons) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const copy: Record<string, any> = {};
+    for (const [k, v] of Object.entries(item)) {
+      if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+      if (k === "apiKeyValue") continue;
+      copy[k] = v;
+    }
+    clean.push(copy as T);
+  }
+  return clean;
+}
+
+export function formatSecretHint(secretValue: string): string {
+  const trimmed = typeof secretValue === "string" ? secretValue.trim() : "";
+  if (trimmed.length >= 8) {
+    return `••••${trimmed.slice(-4)}`;
+  }
+  return "••••";
+}
+
+export function redactSecretValues(text: string, secrets: string[]): string {
+  if (!text || typeof text !== "string") return "";
+  const candidates = new Set<string>();
+  for (const raw of secrets) {
+    if (typeof raw !== "string" || !raw) continue;
+    if (raw.length >= 3) candidates.add(raw);
+    const trimmed = raw.trim();
+    if (trimmed.length >= 3) {
+      candidates.add(trimmed);
+      try {
+        const encoded = encodeURIComponent(trimmed);
+        if (encoded && encoded !== trimmed) candidates.add(encoded);
+      } catch {}
+    }
+  }
+  if (candidates.size === 0) return text;
+  const sorted = Array.from(candidates).sort((a, b) => b.length - a.length);
+  let output = text;
+  for (const secret of sorted) {
+    output = output.split(secret).join("[REDACTED]");
+  }
+  return output;
+}
+
+const OPENAPI_ALLOWED_TYPES = new Set([
+  "STRING",
+  "NUMBER",
+  "INTEGER",
+  "BOOLEAN",
+  "ARRAY",
+  "OBJECT",
+  "NULL",
+]);
+
+const OPENAPI_ALLOWED_KEYS = new Set([
+  "type",
+  "properties",
+  "required",
+  "items",
+  "enum",
+  "description",
+  "nullable",
+  "format",
+]);
+
+export interface OpenApiSchemaValidationResult {
+  valid: boolean;
+  schema?: Record<string, any>;
+  error?: string;
+}
+
+export function sanitizeOpenApiResponseSchema(rawInput: unknown): OpenApiSchemaValidationResult {
+  let parsed: unknown = rawInput;
+  if (typeof rawInput === "string") {
+    const trimmed = rawInput.trim();
+    if (!trimmed) {
+      return { valid: false, error: "Schema JSON is empty." };
+    }
+    if (trimmed.length > 256 * 1024) {
+      return { valid: false, error: "Schema JSON exceeds 256 KB limit." };
+    }
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (err: any) {
+      return {
+        valid: false,
+        error: `Invalid JSON syntax: ${err?.message || "unable to parse schema"}`,
+      };
+    }
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { valid: false, error: "Root schema must be a JSON object." };
+  }
+
+  let nodeCount = 0;
+  const MAX_DEPTH = 16;
+  const MAX_NODES = 256;
+
+  const sanitizeNode = (node: unknown, pathLabel: string, depth: number): Record<string, any> => {
+    if (depth > MAX_DEPTH) {
+      throw new Error(`${pathLabel}: exceeds maximum nesting depth (${MAX_DEPTH}).`);
+    }
+    if (!node || typeof node !== "object" || Array.isArray(node)) {
+      throw new Error(`${pathLabel}: schema node must be a JSON object.`);
+    }
+    nodeCount += 1;
+    if (nodeCount > MAX_NODES) {
+      throw new Error(`Schema exceeds maximum allowed nodes (${MAX_NODES}).`);
+    }
+
+    const src = node as Record<string, unknown>;
+    for (const key of Object.keys(src)) {
+      if (key === "__proto__" || key === "constructor" || key === "prototype") {
+        throw new Error(`${pathLabel}: forbidden property name "${key}".`);
+      }
+      if (!OPENAPI_ALLOWED_KEYS.has(key)) {
+        throw new Error(
+          `${pathLabel}: unsupported keyword "${key}". Allowed OpenAPI 3.0.3 subset: type, properties, required, items, enum, description, nullable, format.`
+        );
+      }
+    }
+
+    if (typeof src.type !== "string" || !src.type.trim()) {
+      throw new Error(`${pathLabel}: missing required "type" string.`);
+    }
+    const upperType = src.type.trim().toUpperCase();
+    if (!OPENAPI_ALLOWED_TYPES.has(upperType)) {
+      throw new Error(
+        `${pathLabel}: invalid type "${src.type}". Expected one of string, number, integer, boolean, array, object, null.`
+      );
+    }
+
+    const clean: Record<string, any> = { type: upperType };
+
+    if (src.description !== undefined) {
+      if (typeof src.description !== "string") {
+        throw new Error(`${pathLabel}.description: must be a string.`);
+      }
+      const desc = src.description.trim();
+      if (desc) clean.description = desc.slice(0, 2048);
+    }
+
+    if (src.nullable !== undefined) {
+      if (typeof src.nullable !== "boolean") {
+        throw new Error(`${pathLabel}.nullable: must be a boolean.`);
+      }
+      clean.nullable = src.nullable;
+    }
+
+    if (src.format !== undefined) {
+      if (typeof src.format !== "string" || !src.format.trim()) {
+        throw new Error(`${pathLabel}.format: must be a non-empty string.`);
+      }
+      clean.format = src.format.trim().slice(0, 64);
+    }
+
+    if (src.enum !== undefined) {
+      if (!Array.isArray(src.enum) || src.enum.length === 0 || src.enum.length > 200) {
+        throw new Error(`${pathLabel}.enum: must be a non-empty array (max 200 entries).`);
+      }
+      const cleanEnum: Array<string | number | boolean | null> = [];
+      for (const entry of src.enum) {
+        if (
+          typeof entry === "string" ||
+          (typeof entry === "number" && Number.isFinite(entry)) ||
+          typeof entry === "boolean" ||
+          entry === null
+        ) {
+          cleanEnum.push(entry);
+        } else {
+          throw new Error(`${pathLabel}.enum: values must be string, number, boolean, or null.`);
+        }
+      }
+      clean.enum = cleanEnum;
+    }
+
+    if (upperType === "OBJECT") {
+      if (!src.properties || typeof src.properties !== "object" || Array.isArray(src.properties)) {
+        throw new Error(`${pathLabel}: OBJECT schema must define a non-empty "properties" map.`);
+      }
+      const propEntries = Object.entries(src.properties as Record<string, unknown>).filter(
+        ([k]) => k !== "__proto__" && k !== "constructor" && k !== "prototype"
+      );
+      if (propEntries.length === 0) {
+        throw new Error(`${pathLabel}.properties: OBJECT schema cannot have empty properties.`);
+      }
+      const cleanProps: Record<string, any> = {};
+      for (const [propName, propVal] of propEntries) {
+        cleanProps[propName] = sanitizeNode(propVal, `${pathLabel}.properties.${propName}`, depth + 1);
+      }
+      clean.properties = cleanProps;
+
+      if (src.required !== undefined) {
+        if (!Array.isArray(src.required)) {
+          throw new Error(`${pathLabel}.required: must be an array of property names.`);
+        }
+        const cleanRequired: string[] = [];
+        for (const reqKey of src.required) {
+          if (typeof reqKey !== "string" || !reqKey.trim()) {
+            throw new Error(`${pathLabel}.required: entries must be non-empty strings.`);
+          }
+          if (!Object.prototype.hasOwnProperty.call(cleanProps, reqKey)) {
+            throw new Error(
+              `${pathLabel}.required: "${reqKey}" is not listed in "${pathLabel}.properties".`
+            );
+          }
+          if (!cleanRequired.includes(reqKey)) {
+            cleanRequired.push(reqKey);
+          }
+        }
+        clean.required = cleanRequired;
+      }
+    } else if (src.properties !== undefined) {
+      throw new Error(`${pathLabel}: "properties" is only valid when type is "object".`);
+    } else if (src.required !== undefined) {
+      throw new Error(`${pathLabel}: "required" is only valid when type is "object".`);
+    }
+
+    if (upperType === "ARRAY") {
+      if (!src.items || typeof src.items !== "object" || Array.isArray(src.items)) {
+        throw new Error(`${pathLabel}: ARRAY schema must define an "items" schema object.`);
+      }
+      clean.items = sanitizeNode(src.items, `${pathLabel}.items`, depth + 1);
+    } else if (src.items !== undefined) {
+      throw new Error(`${pathLabel}: "items" is only valid when type is "array".`);
+    }
+
+    return clean;
+  };
+
+  try {
+    const schema = sanitizeNode(parsed, "schema", 0);
+    return { valid: true, schema };
+  } catch (err: any) {
+    return { valid: false, error: err?.message || "Invalid OpenAPI 3.0.3 schema" };
+  }
+}
+
+export interface ToolConflictResolution {
+  tools?: any[];
+  notice?: string;
+}
+
+export function resolveToolConflictPlan(opts: {
+  structuredOutputActive: boolean;
+  googleSearchRequested: boolean;
+  functionDeclarations: any[];
+}): ToolConflictResolution {
+  const { structuredOutputActive, googleSearchRequested, functionDeclarations } = opts;
+  const hasFunctions = Array.isArray(functionDeclarations) && functionDeclarations.length > 0;
+
+  if (structuredOutputActive) {
+    const paused: string[] = [];
+    if (googleSearchRequested) paused.push("Google Search");
+    if (hasFunctions) paused.push(`${functionDeclarations.length} function declaration(s)`);
+    return {
+      tools: undefined,
+      notice:
+        paused.length > 0
+          ? `Structured Output (responseSchema) active: paused ${paused.join(" and ")} to guarantee valid JSON output.`
+          : undefined,
+    };
+  }
+
+  if (googleSearchRequested && hasFunctions) {
+    return {
+      tools: [{ googleSearch: {} }],
+      notice: `Google Search grounding cannot be combined with function declarations in a single Gemini call; paused ${functionDeclarations.length} function tool(s) so Google Search can run.`,
+    };
+  }
+
+  if (googleSearchRequested) {
+    return { tools: [{ googleSearch: {} }] };
+  }
+
+  if (hasFunctions) {
+    return { tools: [{ functionDeclarations }] };
+  }
+
+  return { tools: undefined };
+}
+
+

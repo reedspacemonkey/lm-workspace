@@ -1193,77 +1193,97 @@ export class VirtualShellEngine {
   }
 
   private runScopedJavaScript(source: string): ShellExecutionOutput {
-    const logs: string[] = [];
-    const formatValue = (val: unknown, pretty = false): string => {
-      if (typeof val === "string") return val;
-      if (typeof val === "bigint") return `${val}n`;
-      if (typeof val === "symbol") return val.toString();
-      if (val instanceof Error) return `${val.name}: ${val.message}`;
-      if (typeof val === "object" && val !== null) {
-        const seen = new WeakSet<object>();
-        try {
-          return JSON.stringify(
-            val,
-            (_key, v) => {
-              if (typeof v === "bigint") return `${v}n`;
-              if (typeof v === "object" && v !== null) {
-                if (seen.has(v)) return "[Circular]";
-                seen.add(v);
-              }
-              return v;
-            },
-            pretty ? 2 : undefined
-          );
-        } catch {
-          return String(val);
-        }
+    return executeSandboxedJavaScript(source, undefined, this.cwd);
+  }
+}
+
+export function executeSandboxedJavaScript(
+  source: string,
+  args?: Record<string, unknown>,
+  cwd = "/workspace"
+): ShellExecutionOutput {
+  const logs: string[] = [];
+  const formatValue = (val: unknown, pretty = false): string => {
+    if (typeof val === "string") return val;
+    if (typeof val === "bigint") return `${val}n`;
+    if (typeof val === "symbol") return val.toString();
+    if (val instanceof Error) return `${val.name}: ${val.message}`;
+    if (typeof val === "object" && val !== null) {
+      const seen = new WeakSet<object>();
+      try {
+        return JSON.stringify(
+          val,
+          (_key, v) => {
+            if (typeof v === "bigint") return `${v}n`;
+            if (typeof v === "object" && v !== null) {
+              if (seen.has(v)) return "[Circular]";
+              seen.add(v);
+            }
+            return v;
+          },
+          pretty ? 2 : undefined
+        );
+      } catch {
+        return String(val);
       }
-      return String(val);
-    };
-
-    const customConsole = {
-      log: (...vals: any[]) => logs.push(vals.map((v) => formatValue(v)).join(" ")),
-      error: (...vals: any[]) => logs.push(vals.map((v) => formatValue(v)).join(" ")),
-      warn: (...vals: any[]) => logs.push(vals.map((v) => formatValue(v)).join(" ")),
-    };
-
-    const shadowedGlobals = [
-      "console",
-      "window",
-      "document",
-      "globalThis",
-      "self",
-      "localStorage",
-      "sessionStorage",
-      "indexedDB",
-      "fetch",
-      "XMLHttpRequest",
-      "WebSocket",
-      "parent",
-      "top",
-      "frames",
-    ] as const;
-
-    try {
-      // Execute inside strict Function scope with shadowed host browser/storage/network globals
-      const fn = new Function(...shadowedGlobals, `"use strict";\n${source}`);
-      const returnVal = fn(customConsole);
-      if (returnVal !== undefined && logs.length === 0) {
-        logs.push(formatValue(returnVal, true));
-      }
-      return {
-        stdout: logs.length > 0 ? logs.join("\n") + "\n" : "",
-        stderr: "",
-        exitCode: 0,
-        cwd: this.cwd,
-      };
-    } catch (err: any) {
-      return {
-        stdout: logs.length > 0 ? logs.join("\n") + "\n" : "",
-        stderr: `${err?.name || "Error"}: ${err?.message || String(err)}\n`,
-        exitCode: 1,
-        cwd: this.cwd,
-      };
     }
+    return String(val);
+  };
+
+  const customConsole = {
+    log: (...vals: any[]) => logs.push(vals.map((v) => formatValue(v)).join(" ")),
+    error: (...vals: any[]) => logs.push(vals.map((v) => formatValue(v)).join(" ")),
+    warn: (...vals: any[]) => logs.push(vals.map((v) => formatValue(v)).join(" ")),
+  };
+
+  const safeArgs =
+    args && typeof args === "object" && !Array.isArray(args)
+      ? (() => {
+          try {
+            return JSON.parse(JSON.stringify(args));
+          } catch {
+            return {};
+          }
+        })()
+      : {};
+
+  const shadowedGlobals = [
+    "console",
+    "args",
+    "window",
+    "document",
+    "globalThis",
+    "self",
+    "localStorage",
+    "sessionStorage",
+    "indexedDB",
+    "fetch",
+    "XMLHttpRequest",
+    "WebSocket",
+    "parent",
+    "top",
+    "frames",
+  ] as const;
+
+  try {
+    // Execute inside strict Function scope with shadowed host browser/storage/network globals
+    const fn = new Function(...shadowedGlobals, `"use strict";\n${source}`);
+    const returnVal = fn(customConsole, safeArgs);
+    if (returnVal !== undefined && logs.length === 0) {
+      logs.push(formatValue(returnVal, true));
+    }
+    return {
+      stdout: logs.length > 0 ? logs.join("\n") + "\n" : "",
+      stderr: "",
+      exitCode: 0,
+      cwd,
+    };
+  } catch (err: any) {
+    return {
+      stdout: logs.length > 0 ? logs.join("\n") + "\n" : "",
+      stderr: `${err?.name || "Error"}: ${err?.message || String(err)}\n`,
+      exitCode: 1,
+      cwd,
+    };
   }
 }

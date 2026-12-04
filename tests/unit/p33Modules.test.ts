@@ -9,6 +9,7 @@ import {
   writeVirtualFile,
 } from "@/lib/webcontainer";
 import { buildWebArtifactSrcdoc } from "@/lib/codeBlockActions";
+import { prepareCustomApiRequest } from "@/lib/serverSecurity";
 import { executeSingleAgentToolCall } from "@/lib/toolExecutor";
 
 afterEach(() => {
@@ -130,6 +131,35 @@ describe("P33 Audit: Stream Reader Cleanup, Virtual FS Path Guards, Vector Chunk
     expect(urlRes.success).toBe(true);
     expect(urlRes.characters_scraped).toBeLessThanOrEqual(15000);
 
+    const preparedQuery = prepareCustomApiRequest(
+      {
+        url: "https://api.example.com/weather",
+        method: "GET",
+        apiKeyLocation: "query",
+        apiKeyHeaderName: "api_key\r\n",
+        apiKeyValue: "secret\nvalue",
+      },
+      { city: "SF" }
+    );
+    expect(preparedQuery.url).toContain("api_key=secretvalue");
+    expect(preparedQuery.url).not.toMatch(/[\r\n]/);
+
+    const proxyFetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      capturedUrls.push(url);
+      if (url.startsWith("https://example.com/huge")) {
+        return {
+          ok: true,
+          text: async () => oversizedHtml,
+        } as any;
+      }
+      return {
+        ok: true,
+        text: async () =>
+          JSON.stringify({ ok: true, status: 200, resultText: JSON.stringify({ ok: true }) }),
+        _init: init,
+      } as any;
+    });
+
     const apiRes = await executeSingleAgentToolCall(
       { name: "weather_api", args: { city: "SF" } },
       {
@@ -153,12 +183,22 @@ describe("P33 Audit: Stream Reader Cleanup, Virtual FS Path Guards, Vector Chunk
           ],
         },
         selfHealTracker: { attempts: 0 },
-        deps: { fetchFn: fetchMock as any },
+        deps: { fetchFn: proxyFetchMock as any },
       }
     );
     expect(apiRes.ok).toBe(true);
-    expect(capturedUrls[1]).toContain("api_key=secretvalue");
-    expect(capturedUrls[1]).not.toMatch(/[\r\n]/);
+    expect(proxyFetchMock).toHaveBeenCalledTimes(1);
+    const [proxyUrl, proxyInit] = proxyFetchMock.mock.calls[0];
+    expect(proxyUrl).toBe("/api/tools/execute");
+    const proxyPayload = JSON.parse(String(proxyInit?.body || "{}"));
+    expect(proxyPayload).toMatchObject({
+      toolId: "w1",
+      url: "https://api.example.com/weather",
+      method: "GET",
+      args: { city: "SF" },
+    });
+    expect(proxyPayload.apiKeyValue).toBeUndefined();
+    expect(JSON.stringify(proxyPayload)).not.toContain("secret");
   });
 
   it("verifies P33 IndexedDB chunk pruning, SemanticMap decoupling, MarkdownBlockEditor URL checks & clipboard guards", () => {

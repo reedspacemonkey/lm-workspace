@@ -387,7 +387,7 @@ export function calculateDetailedContextBudget({
   activeProject = null,
   sessions = [],
   indexedChunkCount = 0,
-  maxOutputTokens = 8192,
+  maxOutputTokens = 65536,
   modelWindowLimit = 1048576,
   systemElements,
 }: DetailedContextBudgetInput): DetailedContextBudget {
@@ -520,7 +520,7 @@ export function calculateDetailedContextBudget({
     totalContextInTokens,
     generatedOutTokens,
     modelTurnCount,
-    maxOutputTokensLimit: maxOutputTokens > 0 ? maxOutputTokens : 8192,
+    maxOutputTokensLimit: maxOutputTokens > 0 ? maxOutputTokens : 65536,
     totalContextTokens,
     modelWindowLimit: safeLimit,
     contextPct,
@@ -1358,4 +1358,85 @@ export function pickWelcomeHeading(options?: {
   }
 
   return formatWelcomeHeading(candidate, options?.displayName);
+}
+
+export interface MentionKnowledgeItemLike {
+  id: string;
+  subject: string;
+  description?: string;
+}
+
+export interface MentionSessionItemLike {
+  id: string;
+  title: string;
+  messages: unknown[];
+}
+
+export interface MentionProjectLike {
+  name: string;
+  description?: string;
+  systemPrompt?: string;
+}
+
+export interface MentionSuggestionsResult<
+  K extends MentionKnowledgeItemLike = MentionKnowledgeItemLike,
+  S extends MentionSessionItemLike = MentionSessionItemLike,
+> {
+  filteredKnowledge: K[];
+  matchDraft: boolean;
+  matchProject: boolean;
+  filteredSessions: S[];
+  hasAny: boolean;
+}
+
+export function computeMentionSuggestions<
+  K extends MentionKnowledgeItemLike,
+  S extends MentionSessionItemLike,
+>({
+  mentionSearch,
+  knowledge,
+  draftContent,
+  activeProjectObj,
+  otherSessions,
+}: {
+  mentionSearch: string | null;
+  knowledge: K[];
+  draftContent: string;
+  activeProjectObj?: MentionProjectLike | null;
+  otherSessions: S[];
+}): MentionSuggestionsResult<K, S> | null {
+  if (mentionSearch === null) return null;
+  const query = mentionSearch.toLowerCase();
+
+  const filteredKnowledge = knowledge
+    .filter((k) => k.subject.toLowerCase().includes(query))
+    .slice(0, 4);
+
+  const matchDraft =
+    ("draft".includes(query) || "document".includes(query)) &&
+    draftContent.trim().length > 0;
+
+  const matchProject = Boolean(
+    activeProjectObj &&
+      ("project".includes(query) ||
+        activeProjectObj.name.toLowerCase().includes(query))
+  );
+
+  const filteredSessions = otherSessions
+    .filter((s) => s.title.toLowerCase().includes(query))
+    .slice(0, 3);
+
+  const hasAny =
+    filteredKnowledge.length > 0 ||
+    matchDraft ||
+    matchProject ||
+    filteredSessions.length > 0;
+
+  return {
+    filteredKnowledge,
+    matchDraft,
+    matchProject,
+    filteredSessions,
+    hasAny,
+  };
 }

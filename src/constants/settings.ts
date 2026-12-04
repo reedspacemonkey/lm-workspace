@@ -13,9 +13,11 @@ import type {
 import type { CustomApiAddon, GenerationParams, McpServer } from "../services/geminiService";
 import {
   DEFAULT_GENERATION_PARAMS,
+  getModelMaxOutputTokens,
   isConfiguredModelId,
   normalizeThinkingForModel,
 } from "./models";
+import { stripSecretsFromCustomAddons } from "../lib/serverSecurity";
 
 export interface AppSettings {
   autonomousSelfHealMode: boolean;
@@ -156,7 +158,7 @@ export function normalizeAppSettings(raw?: Partial<AppSettings> | null): AppSett
   const merged: AppSettings = {
     ...DEFAULT_APP_SETTINGS,
     ...parsed,
-    customApiAddons: Array.isArray(parsed.customApiAddons) ? parsed.customApiAddons : [],
+    customApiAddons: stripSecretsFromCustomAddons<CustomApiAddon>(parsed.customApiAddons),
     mcpServers: Array.isArray(parsed.mcpServers) ? parsed.mcpServers : [],
   };
 
@@ -270,6 +272,48 @@ export function loadNormalizedAppSettings(): AppSettings {
   return { ...DEFAULT_APP_SETTINGS };
 }
 
+export interface LegacyCustomApiSecretMigrationItem {
+  toolId: string;
+  headerName: string;
+  queryParamName?: string;
+  secretValue: string;
+}
+
+export function extractLegacyApiKeySecrets(rawJson: string | null): LegacyCustomApiSecretMigrationItem[] {
+  if (!rawJson || typeof rawJson !== "string") return [];
+  try {
+    const parsed = JSON.parse(rawJson);
+    const addons = Array.isArray(parsed?.customApiAddons) ? parsed.customApiAddons : [];
+    const results: LegacyCustomApiSecretMigrationItem[] = [];
+    for (const addon of addons) {
+      if (!addon || typeof addon !== "object") continue;
+      const toolId = typeof addon.id === "string" ? addon.id.trim() : "";
+      const secretValue = typeof addon.apiKeyValue === "string" ? addon.apiKeyValue : "";
+      const keyLocation = addon.apiKeyLocation === "query" ? "query" : addon.apiKeyLocation === "header" ? "header" : "none";
+      const headerOrParam = typeof addon.apiKeyHeaderName === "string" ? addon.apiKeyHeaderName.trim() : "";
+      if (!toolId || !secretValue || keyLocation === "none") continue;
+      if (keyLocation === "query") {
+        if (!headerOrParam) continue;
+        results.push({
+          toolId,
+          headerName: "",
+          queryParamName: headerOrParam,
+          secretValue,
+        });
+      } else {
+        results.push({
+          toolId,
+          headerName: headerOrParam || "Authorization",
+          secretValue,
+        });
+      }
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
+
 const LEGACY_MODEL_ALIASES: Record<string, string> = {
   "gemini-2.0-flash-lite": "gemini-flash-lite-latest",
   "gemini-3.1-flash-lite-preview": "gemini-flash-lite-latest",
@@ -323,12 +367,20 @@ export function normalizeGenerationParams(
       typeof src.toolsJson === "string"
         ? src.toolsJson
         : DEFAULT_GENERATION_PARAMS.toolsJson,
+    structuredOutputEnabled: Boolean(src.structuredOutputEnabled),
+    responseSchemaJson:
+      typeof src.responseSchemaJson === "string"
+        ? src.responseSchemaJson
+        : DEFAULT_GENERATION_PARAMS.responseSchemaJson || "",
     temperature: numOr(src.temperature, DEFAULT_GENERATION_PARAMS.temperature),
     topP: numOr(src.topP, DEFAULT_GENERATION_PARAMS.topP),
     topK: numOr(src.topK, DEFAULT_GENERATION_PARAMS.topK),
-    maxOutputTokens: numOr(
-      src.maxOutputTokens,
-      DEFAULT_GENERATION_PARAMS.maxOutputTokens
+    maxOutputTokens: Math.max(
+      1,
+      Math.min(
+        getModelMaxOutputTokens(model),
+        numOr(src.maxOutputTokens, Math.min(DEFAULT_GENERATION_PARAMS.maxOutputTokens, getModelMaxOutputTokens(model)))
+      )
     ),
     frequencyPenalty: numOr(
       src.frequencyPenalty,
@@ -348,7 +400,7 @@ export function normalizeGenerationParams(
       ? src.safetySettings
       : DEFAULT_GENERATION_PARAMS.safetySettings,
     customApiAddons: Array.isArray(src.customApiAddons)
-      ? src.customApiAddons
+      ? stripSecretsFromCustomAddons<CustomApiAddon>(src.customApiAddons)
       : undefined,
     mcpServers: Array.isArray(src.mcpServers) ? src.mcpServers : undefined,
     llamacppEndpoint:

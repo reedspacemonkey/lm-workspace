@@ -248,6 +248,19 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = memo(({
 }) => {
   const dragGhostTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dragGhostWrapperRef = useRef<HTMLDivElement | null>(null);
+  const sessionVirtualizerRef = useRef(sessionVirtualizer);
+  sessionVirtualizerRef.current = sessionVirtualizer;
+
+  useEffect(() => {
+    if (!leftSidebarOpen) return;
+    sessionVirtualizerRef.current.measure();
+    const raf = requestAnimationFrame(() => sessionVirtualizerRef.current.measure());
+    const timer = setTimeout(() => sessionVirtualizerRef.current.measure(), 300);
+    return () => {
+      cancelAnimationFrame(raf);
+      clearTimeout(timer);
+    };
+  }, [leftSidebarOpen, uncategorizedSessions.length]);
 
   useEffect(() => {
     return () => {
@@ -326,8 +339,6 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = memo(({
       key={session.id}
       className={cn("group relative", className)}
       style={style}
-      draggable={!isBulkSelectMode}
-      onDragStart={(e) => handleDragStart(e, session.id, "session")}
     >
       {sessionRenameId === session.id ? (
         <div className="flex items-center gap-2 pl-3 py-1 pr-2">
@@ -465,10 +476,65 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = memo(({
                 render={
                   <button
                     type="button"
+                    draggable={!isBulkSelectMode}
                     aria-label="Session options"
-                    className="absolute right-2 top-1/2 -translate-y-1/2 h-6 w-6 inline-flex items-center justify-center opacity-0 group-hover:opacity-100 data-[state=open]:opacity-100 transition-opacity outline-none rounded-lg hover:bg-muted/80 z-10 cursor-pointer"
+                    onDragStart={(e) => {
+                      handleDragStart(e, session.id, "session");
+                      const wrapper = document.createElement("div");
+                      wrapper.style.position = "absolute";
+                      wrapper.style.top = "-1000px";
+
+                      const ghost = document.createElement("div");
+                      ghost.style.cssText =
+                        "background-color: var(--muted); border-radius: 16px; padding: 8px 18px; display: flex; align-items: center; justify-content: flex-start; font-size: 13px; opacity: 0.98; box-shadow: 0 20px 25px -5px rgba(0,0,0,0.1), 0 10px 10px -5px rgba(0,0,0,0.04); border: 1px solid var(--border); width: 220px; pointer-events: none; color: var(--foreground);";
+
+                      const svgNS = "http://www.w3.org/2000/svg";
+                      const icon = document.createElementNS(svgNS, "svg");
+                      icon.setAttribute("width", "14");
+                      icon.setAttribute("height", "14");
+                      icon.setAttribute("viewBox", "0 0 24 24");
+                      icon.setAttribute("fill", "none");
+                      icon.setAttribute("stroke", "currentColor");
+                      icon.setAttribute("stroke-width", "2");
+                      icon.setAttribute("stroke-linecap", "round");
+                      icon.setAttribute("stroke-linejoin", "round");
+                      icon.setAttribute(
+                        "style",
+                        "margin-right: 10px; opacity: 0.6; color: var(--primary); flex-shrink: 0;"
+                      );
+                      const pathEl = document.createElementNS(svgNS, "path");
+                      pathEl.setAttribute(
+                        "d",
+                        "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
+                      );
+                      icon.appendChild(pathEl);
+
+                      const label = document.createElement("span");
+                      label.style.cssText =
+                        "white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600;";
+                      label.textContent = session.title || "Untitled Chat";
+
+                      ghost.appendChild(icon);
+                      ghost.appendChild(label);
+                      wrapper.appendChild(ghost);
+
+                      document.body.appendChild(wrapper);
+                      dragGhostWrapperRef.current = wrapper;
+                      e.dataTransfer.setDragImage(wrapper, 20, 20);
+                      if (dragGhostTimerRef.current) clearTimeout(dragGhostTimerRef.current);
+                      dragGhostTimerRef.current = setTimeout(() => {
+                        dragGhostTimerRef.current = null;
+                        if (document.body.contains(wrapper)) {
+                          document.body.removeChild(wrapper);
+                        }
+                        if (dragGhostWrapperRef.current === wrapper) {
+                          dragGhostWrapperRef.current = null;
+                        }
+                      }, 100);
+                    }}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 h-6 w-6 inline-flex items-center justify-center opacity-0 group-hover:opacity-100 data-[state=open]:opacity-100 transition-opacity outline-none rounded-lg hover:bg-muted/80 z-10 cursor-grab active:cursor-grabbing"
                   >
-                    <MoreHorizontal className="w-3 h-3 text-muted-foreground" />
+                    <MoreHorizontal className="w-3 h-3 text-muted-foreground pointer-events-none" />
                   </button>
                 }
               />
@@ -1259,11 +1325,11 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = memo(({
                           <div className="flex items-center gap-1.5 shrink-0">
                             <button
                               type="button"
+                              aria-label="Export Project Package"
                               onClick={() =>
                                 handleExportProject(activeProject.id)
                               }
                               className="text-[11px] text-muted-foreground hover:text-foreground cursor-pointer flex items-center gap-0.5 px-1 py-0.5 rounded hover:bg-primary/10 whitespace-nowrap transition-colors"
-                              title="Export Project Package (.uaw-project.json)"
                             >
                               <Download className="w-2.5 h-2.5" />
                               <span>Export</span>
@@ -1273,9 +1339,9 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = memo(({
                             </span>
                             <button
                               type="button"
+                              aria-label="Switch to Global view"
                               onClick={() => setActiveProjectId(null)}
                               className="text-[11px] text-muted-foreground hover:text-foreground whitespace-nowrap cursor-pointer"
-                              title="Switch to Global view"
                             >
                               Clear
                             </button>
@@ -1403,11 +1469,37 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = memo(({
                         )}
                       </div>
                     ) : sessions.length === 0 && folders.length === 0 ? (
-                      <div className="px-4 py-20 text-center flex flex-col items-center">
-                        <Sparkles className="w-10 h-10 text-muted-foreground/15 mb-4" />
-                        <p className="text-xs font-medium text-muted-foreground/70 leading-relaxed">
-                          Your workspace is empty
-                        </p>
+                      <div className="flex flex-col gap-4">
+                        <div className="flex items-center justify-between px-2 pb-1.5">
+                          <span className="text-[11px] font-medium text-muted-foreground">
+                            {showArchived ? "Archived Chats" : "Recent Chats"}
+                          </span>
+                          {!showArchived && (
+                            <Tooltip>
+                              <TooltipTrigger
+                                render={
+                                  <button
+                                    type="button"
+                                    aria-label="New Folder"
+                                    className="h-5 w-5 rounded-md hover:bg-muted inline-flex items-center justify-center text-muted-foreground/60 hover:text-foreground transition-colors cursor-pointer"
+                                    onClick={() => createFolder("New Folder")}
+                                  >
+                                    <Plus className="w-3 h-3" />
+                                  </button>
+                                }
+                              />
+                              <TooltipContent side="right">
+                                New Folder
+                              </TooltipContent>
+                            </Tooltip>
+                          )}
+                        </div>
+                        <div className="px-4 py-16 text-center flex flex-col items-center">
+                          <Sparkles className="w-10 h-10 text-muted-foreground/15 mb-4" />
+                          <p className="text-xs font-medium text-muted-foreground/70 leading-relaxed">
+                            Your workspace is empty
+                          </p>
+                        </div>
                       </div>
                     ) : (
                       <div className="flex flex-col gap-4">
@@ -1451,16 +1543,25 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = memo(({
                                 ? "No archived chats"
                                 : "No active chats"}
                             </div>
-                          ) : (
-                            <div
-                              className="relative"
-                              style={{
-                                height: `${sessionVirtualizer.getTotalSize()}px`,
-                              }}
-                            >
-                              {sessionVirtualizer
-                                .getVirtualItems()
-                                .map((virtualItem) => {
+                          ) : (() => {
+                            const virtualItems = sessionVirtualizer.getVirtualItems();
+                            if (virtualItems.length === 0) {
+                              return (
+                                <div className="space-y-1">
+                                  {uncategorizedSessions
+                                    .slice(0, 25)
+                                    .map((session, idx) => renderSessionItem(session, idx))}
+                                </div>
+                              );
+                            }
+                            return (
+                              <div
+                                className="relative"
+                                style={{
+                                  height: `${sessionVirtualizer.getTotalSize()}px`,
+                                }}
+                              >
+                                {virtualItems.map((virtualItem) => {
                                   const session =
                                     uncategorizedSessions[virtualItem.index];
                                   return renderSessionItem(
@@ -1476,8 +1577,9 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = memo(({
                                     }
                                   );
                                 })}
-                            </div>
-                          )}
+                              </div>
+                            );
+                          })()}
                         </div>
                       </div>
                     )}

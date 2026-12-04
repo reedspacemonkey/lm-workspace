@@ -80,6 +80,7 @@ import {
   getModelById,
   getModelDisplayName,
   getModelDocUrl,
+  getModelMaxOutputTokens,
   getModelsForProvider,
   getSupportedThinkingLevels,
   getThinkingLevelLabel,
@@ -91,7 +92,11 @@ import {
   PRESET_PROFILES,
   SYSTEM_PRESETS,
 } from "@/constants/presets";
-import type { GenerationParams, Message } from "@/services/geminiService";
+import type { CustomApiAddon, GenerationParams, Message } from "@/services/geminiService";
+import {
+  resolveToolConflictPlan,
+  sanitizeOpenApiResponseSchema,
+} from "@/lib/serverSecurity";
 import * as db from "@/lib/db";
 import { buildGeminiSDKSnippet } from "@/lib/workspaceHelpers";
 import { cn } from "@/lib/utils";
@@ -150,6 +155,136 @@ const STEERING_PROMPT_PRESETS = [
     prompt: "Ask guiding questions to help me arrive at the answer myself.",
   },
 ] as const;
+
+const STARTER_OPENAPI_SCHEMA = JSON.stringify(
+  {
+    type: "OBJECT",
+    properties: {
+      summary: {
+        type: "STRING",
+        description: "Concise one-paragraph executive summary.",
+      },
+      keyPoints: {
+        type: "ARRAY",
+        items: { type: "STRING" },
+        description: "Bulleted key findings.",
+      },
+      confidence: {
+        type: "NUMBER",
+        nullable: true,
+        description: "Optional confidence score between 0 and 1.",
+      },
+    },
+    required: ["summary", "keyPoints"],
+  },
+  null,
+  2
+);
+
+interface ClampedNumberInputProps {
+  value: number;
+  min: number;
+  max: number;
+  step?: number;
+  integer?: boolean;
+  ariaLabel: string;
+  className?: string;
+  onCommit: (next: number) => void;
+}
+
+const ClampedNumberInput: React.FC<ClampedNumberInputProps> = ({
+  value,
+  min,
+  max,
+  step = 0.01,
+  integer = false,
+  ariaLabel,
+  className,
+  onCommit,
+}) => {
+  const [draft, setDraft] = useState<string>(() => String(value));
+  const isFocusedRef = React.useRef(false);
+
+  useEffect(() => {
+    if (!isFocusedRef.current) {
+      setDraft(String(value));
+    }
+  }, [value]);
+
+  const clampValue = useCallback(
+    (num: number) => {
+      const normalized = integer ? Math.round(num) : Math.round(num * 10000) / 10000;
+      return Math.max(min, Math.min(max, normalized));
+    },
+    [min, max, integer]
+  );
+
+  const commitDraft = useCallback(
+    (rawText: string) => {
+      const trimmed = rawText.trim();
+      if (!trimmed || trimmed === "-" || trimmed === "." || trimmed === "-.") {
+        setDraft(String(clampValue(value)));
+        return;
+      }
+      const parsed = integer ? parseInt(trimmed, 10) : Number(trimmed);
+      if (!Number.isFinite(parsed)) {
+        setDraft(String(clampValue(value)));
+        return;
+      }
+      const clamped = clampValue(parsed);
+      setDraft(String(clamped));
+      if (clamped !== value) {
+        onCommit(clamped);
+      }
+    },
+    [clampValue, integer, onCommit, value]
+  );
+
+  return (
+    <Input
+      type="text"
+      inputMode={integer ? "numeric" : "decimal"}
+      aria-label={ariaLabel}
+      value={draft}
+      step={step}
+      onFocus={() => {
+        isFocusedRef.current = true;
+        setDraft(String(value));
+      }}
+      onChange={(e) => {
+        const nextRaw = e.target.value;
+        setDraft(nextRaw);
+        const trimmed = nextRaw.trim();
+        if (
+          !trimmed ||
+          trimmed === "-" ||
+          trimmed === "." ||
+          trimmed === "-." ||
+          trimmed.endsWith(".")
+        ) {
+          return;
+        }
+        const parsed = integer ? parseInt(trimmed, 10) : Number(trimmed);
+        if (Number.isFinite(parsed) && parsed >= min && parsed <= max) {
+          const normalized = integer ? Math.round(parsed) : Math.round(parsed * 10000) / 10000;
+          if (normalized !== value) {
+            onCommit(normalized);
+          }
+        }
+      }}
+      onBlur={() => {
+        isFocusedRef.current = false;
+        commitDraft(draft);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          e.currentTarget.blur();
+        }
+      }}
+      className={className}
+    />
+  );
+};
 
 const LazyPanelFallback = ({ label = "Loading..." }: { label?: string }) => (
   <div className="flex-1 flex flex-col items-center justify-center p-8 text-xs text-muted-foreground gap-2 select-none min-h-[140px]">
@@ -249,6 +384,8 @@ export interface RightControlPanelProps {
   setStopSequenceInput: React.Dispatch<React.SetStateAction<string>>;
   addStopSequence: () => void;
   removeStopSequence: (seq: string) => void;
+  customApiAddons?: CustomApiAddon[];
+  onOpenExecutableFunctions?: () => void;
 }
 
 export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
@@ -325,6 +462,8 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
   setStopSequenceInput,
   addStopSequence,
   removeStopSequence,
+  customApiAddons = [],
+  onOpenExecutableFunctions,
 }) => {
   const draftFocusTimerRef = React.useRef<number | null>(null);
   const [hasOpenedDocTab, setHasOpenedDocTab] = useState(
@@ -470,6 +609,48 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
     [profiles]
   );
 
+  const modelMaxOutputTokensLimit = useMemo(
+    () => getModelMaxOutputTokens(params.model),
+    [params.model]
+  );
+
+  const structuredSchemaValidation = useMemo(() => {
+    if (!params.structuredOutputEnabled) return null;
+    return sanitizeOpenApiResponseSchema(params.responseSchemaJson || "");
+  }, [params.structuredOutputEnabled, params.responseSchemaJson]);
+
+  const enabledCustomAddonsCount = useMemo(
+    () => customApiAddons.filter((a) => a.isEnabled).length,
+    [customApiAddons]
+  );
+
+  const toolConflictNotice = useMemo(() => {
+    const hasTools =
+      params.enablePython === true ||
+      params.enableWorkspace === true ||
+      params.enableUrlReader === true ||
+      params.enableGraphing !== false ||
+      params.crossChatContext === true ||
+      enabledCustomAddonsCount > 0 ||
+      Boolean(params.toolsJson?.trim());
+    return resolveToolConflictPlan({
+      structuredOutputActive: Boolean(params.structuredOutputEnabled && structuredSchemaValidation?.valid),
+      googleSearchRequested: Boolean(params.googleSearch),
+      functionDeclarations: hasTools ? [{}] : [],
+    }).notice;
+  }, [
+    params.structuredOutputEnabled,
+    structuredSchemaValidation?.valid,
+    params.googleSearch,
+    params.enablePython,
+    params.enableWorkspace,
+    params.enableUrlReader,
+    params.enableGraphing,
+    params.crossChatContext,
+    params.toolsJson,
+    enabledCustomAddonsCount,
+  ]);
+
   return (
     <div className="relative z-30 flex h-full print:hidden">
       {rightSidebarOpen && (
@@ -542,83 +723,56 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
                         showArtifactsTab && showLabTab ? "grid-cols-3" : "grid-cols-2"
                       )}
                     >
-                      <Tooltip>
-                        <TooltipTrigger
-                          render={
-                            <button
-                              type="button"
-                              onClick={() => setRightSidebarTab("session")}
-                              className={cn(
-                                "flex items-center justify-center rounded-md transition-all h-7 cursor-pointer focus:outline-none",
-                                rightSidebarTab === "session"
-                                  ? "bg-background text-foreground shadow-xs font-semibold"
-                                  : "hover:text-foreground text-muted-foreground/85 hover:bg-background/20"
-                              )}
-                            >
-                              <Sliders className="w-3.5 h-3.5 mr-1 shrink-0" />
-                              <span className="text-[11px] tracking-tight whitespace-nowrap">
-                                Session
-                              </span>
-                            </button>
-                          }
-                        />
-                        <TooltipContent side="bottom" sideOffset={8}>
-                          Parameters &amp; Chat Outline
-                        </TooltipContent>
-                      </Tooltip>
+                      <button
+                        type="button"
+                        onClick={() => setRightSidebarTab("session")}
+                        className={cn(
+                          "flex items-center justify-center rounded-md transition-all h-7 cursor-pointer focus:outline-none",
+                          rightSidebarTab === "session"
+                            ? "bg-background text-foreground shadow-xs font-semibold"
+                            : "hover:text-foreground text-muted-foreground/85 hover:bg-background/20"
+                        )}
+                      >
+                        <Sliders className="w-3.5 h-3.5 mr-1 shrink-0" />
+                        <span className="text-[11px] tracking-tight whitespace-nowrap">
+                          Session
+                        </span>
+                      </button>
 
                       {showArtifactsTab && (
-                        <Tooltip>
-                          <TooltipTrigger
-                            render={
-                              <button
-                                type="button"
-                                onClick={() => setRightSidebarTab("doc")}
-                                className={cn(
-                                  "flex items-center justify-center rounded-md transition-all h-7 cursor-pointer focus:outline-none",
-                                  rightSidebarTab === "doc"
-                                    ? "bg-background text-foreground shadow-xs font-semibold"
-                                    : "hover:text-foreground text-muted-foreground/85 hover:bg-background/20"
-                                )}
-                              >
-                                <BespokeDocumentIcon className="w-3.5 h-3.5 mr-1 shrink-0" />
-                                <span className="text-[11px] tracking-tight whitespace-nowrap">
-                                  Artifacts
-                                </span>
-                              </button>
-                            }
-                          />
-                          <TooltipContent side="bottom" sideOffset={8}>
-                            Chat Artifacts, Canvas &amp; LaTeX
-                          </TooltipContent>
-                        </Tooltip>
+                        <button
+                          type="button"
+                          onClick={() => setRightSidebarTab("doc")}
+                          className={cn(
+                            "flex items-center justify-center rounded-md transition-all h-7 cursor-pointer focus:outline-none",
+                            rightSidebarTab === "doc"
+                              ? "bg-background text-foreground shadow-xs font-semibold"
+                              : "hover:text-foreground text-muted-foreground/85 hover:bg-background/20"
+                          )}
+                        >
+                          <BespokeDocumentIcon className="w-3.5 h-3.5 mr-1 shrink-0" />
+                          <span className="text-[11px] tracking-tight whitespace-nowrap">
+                            Artifacts
+                          </span>
+                        </button>
                       )}
 
                       {showLabTab && (
-                        <Tooltip>
-                          <TooltipTrigger
-                            render={
-                              <button
-                                type="button"
-                                onClick={() => setRightSidebarTab("lab")}
-                                className={cn(
-                                  "flex items-center justify-center rounded-md transition-all h-7 cursor-pointer focus:outline-none",
-                                  rightSidebarTab === "lab"
-                                    ? "bg-background text-foreground shadow-xs font-semibold"
-                                    : "hover:text-foreground text-muted-foreground/85 hover:bg-background/20"
-                                )}
-                              >
-                                <SandboxWorkspaceIcon className="w-3.5 h-3.5 mr-1 shrink-0" />
-                                <span className="text-[11px] tracking-tight whitespace-nowrap">
-                                  Lab
-                                </span>
-                              </button>
-                            }
-                          />
-                          <TooltipContent side="bottom" sideOffset={8}>
-                            Sandbox &amp; Web Browser
-                          </TooltipContent>
-                        </Tooltip>
+                        <button
+                          type="button"
+                          onClick={() => setRightSidebarTab("lab")}
+                          className={cn(
+                            "flex items-center justify-center rounded-md transition-all h-7 cursor-pointer focus:outline-none",
+                            rightSidebarTab === "lab"
+                              ? "bg-background text-foreground shadow-xs font-semibold"
+                              : "hover:text-foreground text-muted-foreground/85 hover:bg-background/20"
+                          )}
+                        >
+                          <SandboxWorkspaceIcon className="w-3.5 h-3.5 mr-1 shrink-0" />
+                          <span className="text-[11px] tracking-tight whitespace-nowrap">
+                            Lab
+                          </span>
+                        </button>
                       )}
                     </div>
                   )}
@@ -1518,12 +1672,13 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
                                 handleParamChange("enableWorkspace", false);
                                 handleParamChange("enableUrlReader", false);
                                 handleParamChange("enableGraphing", false);
+                                handleParamChange("enableHtmlWidget", false);
+                                handleParamChange("enableWorkspaceDocs", false);
                                 toggleAgenticMode(false);
                                 toast.info(
                                   "All external add-ons disabled (Plain LLM Mode)."
                                 );
                               }}
-                              title="Disable all external sandboxes, tools, and integrations for direct plain LLM chat"
                             >
                               Plain LLM
                             </Button>
@@ -1543,7 +1698,6 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
                                   "All workspace capabilities and add-ons enabled!"
                                 );
                               }}
-                              title="Enable all available tools and sandboxes"
                             >
                               Enable All
                             </Button>
@@ -1643,7 +1797,7 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
                               </div>
                               <Switch
                                 aria-label="Toggle Python Sandbox"
-                                checked={params.enablePython !== false}
+                                checked={params.enablePython === true}
                                 onCheckedChange={(v) =>
                                   handleParamChange("enablePython", v)
                                 }
@@ -1659,12 +1813,12 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
                                   </Label>
                                 </div>
                                 <span className="text-[11px] text-muted-foreground leading-tight">
-                                  File systems (WebContainers)
+                                  Browser shell &amp; files (wasmsh / WebContainers)
                                 </span>
                               </div>
                               <Switch
                                 aria-label="Toggle Sandbox Workspace"
-                                checked={params.enableWorkspace !== false}
+                                checked={params.enableWorkspace === true}
                                 onCheckedChange={(v) =>
                                   handleParamChange("enableWorkspace", v)
                                 }
@@ -1685,7 +1839,7 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
                               </div>
                               <Switch
                                 aria-label="Toggle Web Reader and Crawler"
-                                checked={params.enableUrlReader !== false}
+                                checked={params.enableUrlReader === true}
                                 onCheckedChange={(v) =>
                                   handleParamChange("enableUrlReader", v)
                                 }
@@ -1715,28 +1869,128 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
                           </div>
                         </div>
 
+                        {/* Structured Output (OpenAPI 3.0.3 Schema) */}
                         <div className="border-t border-border/40 pt-4 space-y-3">
-                          <div className="flex items-center justify-between">
-                            <Label className="text-xs font-semibold text-foreground flex items-center gap-1.5">
-                              Function Calling (JSON)
-                            </Label>
-                            <Tooltip>
-                              <TooltipTrigger
-                                render={
-                                  <button
-                                    type="button"
-                                    aria-label="About Function Calling JSON"
-                                    className="inline-flex cursor-help border-0 p-0 bg-transparent text-muted-foreground hover:text-foreground transition-colors"
-                                  >
-                                    <Info className="w-3.5 h-3.5" />
-                                  </button>
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <Label className="text-xs font-semibold text-foreground">
+                                Structured Output
+                              </Label>
+                              <Tooltip>
+                                <TooltipTrigger
+                                  render={
+                                    <button
+                                      type="button"
+                                      aria-label="About Structured Output"
+                                      className="inline-flex cursor-help border-0 p-0 bg-transparent text-muted-foreground hover:text-foreground transition-colors shrink-0"
+                                    >
+                                      <Info className="w-3.5 h-3.5" />
+                                    </button>
+                                  }
+                                />
+                                <TooltipContent className="max-w-xs">
+                                  Enforces JSON output matching an OpenAPI 3.0.3 schema (type, properties, required, items, enum, description, nullable, format).
+                                </TooltipContent>
+                              </Tooltip>
+                            </div>
+                            <Switch
+                              aria-label="Toggle Structured Output"
+                              checked={Boolean(params.structuredOutputEnabled)}
+                              onCheckedChange={(v) =>
+                                handleParamChange("structuredOutputEnabled", v)
+                              }
+                            />
+                          </div>
+
+                          {params.structuredOutputEnabled && (
+                            <div className="space-y-2">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[11px] text-muted-foreground">
+                                  OpenAPI 3.0.3 JSON Schema
+                                </span>
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="xs"
+                                  className="h-6 px-2 text-[11px] rounded-md cursor-pointer"
+                                  onClick={() =>
+                                    handleParamChange("responseSchemaJson", STARTER_OPENAPI_SCHEMA)
+                                  }
+                                >
+                                  Starter Template
+                                </Button>
+                              </div>
+                              <Textarea
+                                aria-label="Structured Output Schema JSON"
+                                placeholder='{"type": "OBJECT", "properties": {"answer": {"type": "STRING"}}, "required": ["answer"]}'
+                                className="min-h-[120px] max-h-[260px] bg-background/50 resize-none border-border/40 focus-visible:ring-0 focus-visible:border-primary/50 text-[11px] font-mono rounded-lg scrollbar-custom"
+                                value={params.responseSchemaJson || ""}
+                                onChange={(e) =>
+                                  handleParamChange("responseSchemaJson", e.target.value)
                                 }
                               />
-                              <TooltipContent>
-                                Provide a JSON array of function declarations.
-                              </TooltipContent>
-                            </Tooltip>
+                              {structuredSchemaValidation && (
+                                <div
+                                  className={cn(
+                                    "text-[11px] px-2.5 py-1.5 rounded-md border leading-snug",
+                                    structuredSchemaValidation.valid
+                                      ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-700 dark:text-emerald-300"
+                                      : "bg-destructive/10 border-destructive/25 text-destructive"
+                                  )}
+                                >
+                                  {structuredSchemaValidation.valid
+                                    ? "Valid OpenAPI 3.0.3 responseSchema ready."
+                                    : structuredSchemaValidation.error}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {toolConflictNotice && (
+                            <p className="text-[11px] text-amber-600 dark:text-amber-400 leading-snug">
+                              {toolConflictNotice}
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="border-t border-border/40 pt-4 space-y-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5">
+                              <Label className="text-xs font-semibold text-foreground">
+                                Function Calling (JSON)
+                              </Label>
+                              <Tooltip>
+                                <TooltipTrigger
+                                  render={
+                                    <button
+                                      type="button"
+                                      aria-label="About Function Calling JSON"
+                                      className="inline-flex cursor-help border-0 p-0 bg-transparent text-muted-foreground hover:text-foreground transition-colors"
+                                    >
+                                      <Info className="w-3.5 h-3.5" />
+                                    </button>
+                                  }
+                                />
+                                <TooltipContent>
+                                  Provide a JSON array of function declarations.
+                                </TooltipContent>
+                              </Tooltip>
+                            </div>
                           </div>
+                          {onOpenExecutableFunctions && (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="xs"
+                              onClick={onOpenExecutableFunctions}
+                              className="w-full justify-between h-7 px-2.5 text-[11px] rounded-md cursor-pointer font-medium"
+                            >
+                              <span>Manage Executable Functions</span>
+                              <span className="font-mono text-muted-foreground">
+                                {enabledCustomAddonsCount > 0 ? `${enabledCustomAddonsCount} active` : "Configure"}
+                              </span>
+                            </Button>
+                          )}
                           <Textarea
                             placeholder='[{"name": "get_weather", "description": "Get weather", "parameters": {...}}]'
                             className="min-h-[100px] bg-background/50 resize-none border-border/40 focus-visible:ring-0 focus-visible:border-primary/50 text-[11px] font-mono rounded-lg scrollbar-custom"
@@ -1808,15 +2062,10 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
                               }
                               className="flex-1"
                             />
-                            <Input
-                              type="number"
-                              value={params.temperature ?? ""}
-                              onChange={(e) =>
-                                handleParamChange(
-                                  "temperature",
-                                  parseFloat(e.target.value) || 0
-                                )
-                              }
+                            <ClampedNumberInput
+                              ariaLabel="Temperature value"
+                              value={params.temperature ?? 1}
+                              onCommit={(val) => handleParamChange("temperature", val)}
                               className="w-16 h-8 text-xs font-mono tabular-nums px-2 bg-background/50 border-border/50 focus-visible:ring-0 focus-visible:border-primary/50 rounded-lg"
                               step={0.01}
                               min={0}
@@ -1861,15 +2110,10 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
                               }
                               className="flex-1"
                             />
-                            <Input
-                              type="number"
-                              value={params.topP ?? ""}
-                              onChange={(e) =>
-                                handleParamChange(
-                                  "topP",
-                                  parseFloat(e.target.value) || 0
-                                )
-                              }
+                            <ClampedNumberInput
+                              ariaLabel="Top P value"
+                              value={params.topP ?? 0.95}
+                              onCommit={(val) => handleParamChange("topP", val)}
                               className="w-16 h-8 text-xs font-mono tabular-nums px-2 bg-background/50 border-border/40 focus-visible:ring-0 focus-visible:border-primary/50 rounded-lg"
                               step={0.01}
                               min={0}
@@ -1914,15 +2158,11 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
                               }
                               className="flex-1"
                             />
-                            <Input
-                              type="number"
-                              value={params.topK ?? ""}
-                              onChange={(e) =>
-                                handleParamChange(
-                                  "topK",
-                                  parseInt(e.target.value) || 1
-                                )
-                              }
+                            <ClampedNumberInput
+                              ariaLabel="Top K value"
+                              integer
+                              value={params.topK ?? 64}
+                              onCommit={(val) => handleParamChange("topK", val)}
                               className="w-16 h-8 text-xs font-mono tabular-nums px-2 bg-background/50 border-border/40 focus-visible:ring-0 focus-visible:border-primary/50 rounded-lg"
                               step={1}
                               min={1}
@@ -1967,15 +2207,10 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
                               }
                               className="flex-1"
                             />
-                            <Input
-                              type="number"
-                              value={params.frequencyPenalty ?? ""}
-                              onChange={(e) =>
-                                handleParamChange(
-                                  "frequencyPenalty",
-                                  parseFloat(e.target.value) || 0
-                                )
-                              }
+                            <ClampedNumberInput
+                              ariaLabel="Frequency Penalty value"
+                              value={params.frequencyPenalty ?? 0}
+                              onCommit={(val) => handleParamChange("frequencyPenalty", val)}
                               className="w-16 h-8 text-xs font-mono tabular-nums px-2 bg-background/50 border-border/40 focus-visible:ring-0 focus-visible:border-primary/50 rounded-lg"
                               step={0.01}
                               min={-2}
@@ -2020,15 +2255,10 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
                               }
                               className="flex-1"
                             />
-                            <Input
-                              type="number"
-                              value={params.presencePenalty ?? ""}
-                              onChange={(e) =>
-                                handleParamChange(
-                                  "presencePenalty",
-                                  parseFloat(e.target.value) || 0
-                                )
-                              }
+                            <ClampedNumberInput
+                              ariaLabel="Presence Penalty value"
+                              value={params.presencePenalty ?? 0}
+                              onCommit={(val) => handleParamChange("presencePenalty", val)}
                               className="w-16 h-8 text-xs font-mono tabular-nums px-2 bg-background/50 border-border/40 focus-visible:ring-0 focus-visible:border-primary/50 rounded-lg"
                               step={0.01}
                               min={-2}
@@ -2056,36 +2286,35 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
                                 />
                                 <TooltipContent className="max-w-xs">
                                   The maximum number of tokens to generate in
-                                  the response.
+                                  the response (max {modelMaxOutputTokensLimit.toLocaleString()} for this model).
                                 </TooltipContent>
                               </Tooltip>
                             </Label>
+                            <span className="text-[11px] font-mono tabular-nums text-muted-foreground">
+                              max {modelMaxOutputTokensLimit.toLocaleString()}
+                            </span>
                           </div>
                           <div className="flex items-center gap-3">
                             <Slider
                               aria-label="Max Output Tokens"
-                              value={[params.maxOutputTokens ?? 8192]}
+                              value={[Math.min(modelMaxOutputTokensLimit, params.maxOutputTokens ?? 65536)]}
                               min={1}
-                              max={128000}
+                              max={modelMaxOutputTokensLimit}
                               step={1}
                               onValueChange={(v) =>
                                 handleParamChange("maxOutputTokens", v[0])
                               }
                               className="flex-1"
                             />
-                            <Input
-                              type="number"
-                              value={params.maxOutputTokens ?? ""}
-                              onChange={(e) =>
-                                handleParamChange(
-                                  "maxOutputTokens",
-                                  parseInt(e.target.value) || 1
-                                )
-                              }
+                            <ClampedNumberInput
+                              ariaLabel="Max Output Tokens value"
+                              integer
+                              value={Math.min(modelMaxOutputTokensLimit, params.maxOutputTokens ?? 65536)}
+                              onCommit={(val) => handleParamChange("maxOutputTokens", val)}
                               className="w-20 h-8 text-xs font-mono tabular-nums px-2 bg-background/50 border-border/40 focus-visible:ring-0 focus-visible:border-primary/50 rounded-lg"
                               step={1}
                               min={1}
-                              max={128000}
+                              max={modelMaxOutputTokensLimit}
                             />
                           </div>
                         </div>
@@ -2112,19 +2341,39 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
                               </TooltipContent>
                             </Tooltip>
                           </Label>
-                          <Input
-                            type="number"
-                            placeholder="Deterministic seed integer (optional)"
-                            className="h-8 text-xs font-mono tabular-nums bg-background/50 border-border/40 focus-visible:ring-0 focus-visible:border-primary/50 rounded-lg"
-                            value={params.seed ?? ""}
-                            onChange={(e) => {
-                              const val = parseInt(e.target.value);
-                              handleParamChange(
-                                "seed",
-                                isNaN(val) ? undefined : val
-                              );
-                            }}
-                          />
+                          <div className="flex items-center gap-1.5">
+                            <Input
+                              type="number"
+                              aria-label="Seed integer"
+                              placeholder="Deterministic seed integer (optional)"
+                              className="h-8 text-xs font-mono tabular-nums bg-background/50 border-border/40 focus-visible:ring-0 focus-visible:border-primary/50 rounded-lg"
+                              value={params.seed ?? ""}
+                              onChange={(e) => {
+                                const trimmed = e.target.value.trim();
+                                if (!trimmed) {
+                                  handleParamChange("seed", undefined);
+                                  return;
+                                }
+                                const val = parseInt(trimmed, 10);
+                                handleParamChange(
+                                  "seed",
+                                  Number.isFinite(val) ? val : undefined
+                                );
+                              }}
+                            />
+                            {params.seed !== undefined && (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon"
+                                aria-label="Clear seed"
+                                className="h-8 w-8 shrink-0 text-muted-foreground hover:text-foreground"
+                                onClick={() => handleParamChange("seed", undefined)}
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </Button>
+                            )}
+                          </div>
                         </div>
 
                         {/* Stop Sequences */}

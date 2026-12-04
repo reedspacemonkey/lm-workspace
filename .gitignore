@@ -3,6 +3,7 @@ build/
 dist/
 coverage/
 .DS_Store
+.uaw-tool-secrets.json
 *.log
 .env*
 !.env.example

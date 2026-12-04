@@ -18,6 +18,7 @@ import {
   Edit2,
   FileDown,
   FileText,
+  Info,
   Layers,
   PanelRightOpen,
   Share2,
@@ -250,19 +251,27 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = memo(({
               } = sessionMetrics;
 
               return (
-                <div className="flex items-center gap-2 pointer-events-auto">
+                <div className="flex items-center gap-1.5 pointer-events-auto">
+                  <button
+                    type="button"
+                    onClick={startEditingTitle}
+                    className="text-sm font-semibold truncate hover:text-foreground pointer-events-auto cursor-pointer flex items-center gap-2 hover:bg-muted/50 rounded-xl px-3 py-1 group/header-title transition-all max-w-[180px] sm:max-w-[280px] select-none border border-transparent hover:border-border/40 shadow-xs text-left"
+                  >
+                    <span className="truncate">
+                      {activeSession?.title || "Untitled Chat"}
+                    </span>
+                    <Edit2 className="w-3 h-3 opacity-0 group-hover/header-title:opacity-75 transition-opacity text-muted-foreground/80 shrink-0" />
+                  </button>
+
                   <Tooltip>
                     <TooltipTrigger
                       render={
                         <button
                           type="button"
-                          onClick={startEditingTitle}
-                          className="text-sm font-semibold truncate hover:text-foreground pointer-events-auto cursor-pointer flex items-center gap-2 hover:bg-muted/50 rounded-xl px-3 py-1 group/header-title transition-all max-w-[180px] sm:max-w-[280px] select-none border border-transparent hover:border-border/40 shadow-xs text-left"
+                          aria-label="Session Metrics"
+                          className="h-6 w-6 inline-flex items-center justify-center rounded-lg text-muted-foreground/65 hover:text-foreground hover:bg-muted/50 transition-colors cursor-help shrink-0"
                         >
-                          <span className="truncate">
-                            {activeSession?.title || "Untitled Chat"}
-                          </span>
-                          <Edit2 className="w-3 h-3 opacity-0 group-hover/header-title:opacity-75 transition-opacity text-muted-foreground/80 shrink-0" />
+                          <Info className="w-3.5 h-3.5" />
                         </button>
                       }
                     />
@@ -470,8 +479,8 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = memo(({
                       render={
                         <button
                           type="button"
+                          aria-label={`Switch active model (${activeModelObj.name})`}
                           className="flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded-lg bg-muted/40 hover:bg-muted/75 text-muted-foreground hover:text-foreground border border-border/40 transition-colors cursor-pointer shrink-0 select-none font-sans"
-                          title="Active Model (Click to Switch)"
                         >
                           {activeModelObj.provider === "google" && (
                             <Sparkles className="w-3 h-3 text-emerald-500 shrink-0" />

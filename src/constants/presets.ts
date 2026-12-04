@@ -170,7 +170,7 @@ export const DEFAULT_PARAMS = {
   temperature: 1,
   topP: 0.95,
   topK: 64,
-  maxOutputTokens: 8192,
+  maxOutputTokens: 65536,
   frequencyPenalty: 0,
   presencePenalty: 0,
 };

@@ -10,6 +10,7 @@ import type { Artifact } from "../components/ArtifactRenderer";
 import type { AppSettings } from "../constants/settings";
 import {
   DEFAULT_GENERATION_PARAMS,
+  getModelMaxOutputTokens,
   normalizeThinkingForModel,
 } from "../constants/models";
 import { normalizeGenerationParams, normalizeLegacyModelId } from "../constants/settings";
@@ -834,6 +835,7 @@ export function useWorkspaceShell(opts: UseWorkspaceShellOptions) {
           }
 
           const newModel = resolvedModel;
+          const modelMaxCap = getModelMaxOutputTokens(newModel);
           let stored: string | null = null;
           try {
             stored = localStorage.getItem(`uaw-model-params-${newModel}`);
@@ -844,11 +846,12 @@ export function useWorkspaceShell(opts: UseWorkspaceShellOptions) {
               if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
                 const numOr = (val: unknown, fallback: number) =>
                   typeof val === "number" && Number.isFinite(val) ? val : fallback;
+                const storedMax = numOr(parsed.maxOutputTokens, updated.maxOutputTokens);
                 loadedModelSpecificParams = {
                   temperature: numOr(parsed.temperature, updated.temperature),
                   topP: numOr(parsed.topP, updated.topP),
                   topK: numOr(parsed.topK, updated.topK),
-                  maxOutputTokens: numOr(parsed.maxOutputTokens, updated.maxOutputTokens),
+                  maxOutputTokens: Math.max(1, Math.min(modelMaxCap, storedMax)),
                   frequencyPenalty: numOr(parsed.frequencyPenalty, updated.frequencyPenalty),
                   presencePenalty: numOr(parsed.presencePenalty, updated.presencePenalty),
                 };
@@ -858,15 +861,18 @@ export function useWorkspaceShell(opts: UseWorkspaceShellOptions) {
               console.error("Error loading model-specific parameters", e);
             }
           } else {
-            const isReasoning = ["deepseek-r1", "o1", "o3-mini"].some((m) =>
-              newModel.toLowerCase().includes(m)
-            );
-            loadedModelSpecificParams = {
-              temperature: isReasoning ? 1.0 : newModel.toLowerCase().includes("claude") ? 0.7 : 1.0,
-              topP: newModel.toLowerCase().includes("claude") ? 0.9 : 0.95,
-              topK: 64,
-            };
-            updated = { ...updated, ...loadedModelSpecificParams };
+            const currentMax =
+              typeof updated.maxOutputTokens === "number" && Number.isFinite(updated.maxOutputTokens)
+                ? updated.maxOutputTokens
+                : Math.min(DEFAULT_GENERATION_PARAMS.maxOutputTokens, modelMaxCap);
+            const clampedMax = Math.max(1, Math.min(modelMaxCap, currentMax));
+            if (clampedMax !== updated.maxOutputTokens) {
+              updated.maxOutputTokens = clampedMax;
+              loadedModelSpecificParams = {
+                ...loadedModelSpecificParams,
+                maxOutputTokens: clampedMax,
+              };
+            }
           }
         } else if (
           ["temperature", "topP", "topK", "maxOutputTokens", "frequencyPenalty", "presencePenalty"].includes(

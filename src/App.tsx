@@ -50,6 +50,7 @@ import {
   applyModelSpecificParams,
 } from "./constants/models";
 import {
+  extractLegacyApiKeySecrets,
   loadNormalizedAppSettings,
   type AppSettings,
 } from "./constants/settings";
@@ -122,12 +123,91 @@ export default function App() {
   const isNearBottomRef = useRef<boolean>(true);
 
   // App preferences & model generation parameters
+  const legacyApiSecretsRef = useRef<ReturnType<typeof extractLegacyApiKeySecrets> | null>(null);
+  if (legacyApiSecretsRef.current === null && typeof localStorage !== "undefined") {
+    try {
+      legacyApiSecretsRef.current = extractLegacyApiKeySecrets(
+        localStorage.getItem("uaw-settings")
+      );
+    } catch {
+      legacyApiSecretsRef.current = [];
+    }
+  }
   const [appSettings, setAppSettings] = useState<AppSettings>(loadNormalizedAppSettings);
   useEffect(() => {
     try {
       localStorage.setItem("uaw-settings", JSON.stringify(appSettings));
     } catch {}
   }, [appSettings]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const pendingSecrets = legacyApiSecretsRef.current || [];
+    legacyApiSecretsRef.current = [];
+
+    const syncToolSecrets = async () => {
+      for (const item of pendingSecrets) {
+        try {
+          const res = await fetch("/api/tools/secrets", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            signal: typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+              ? AbortSignal.timeout(5000)
+              : undefined,
+            body: JSON.stringify(item),
+          });
+          await res.body?.cancel?.().catch(() => {});
+        } catch {
+          // Ignore if offline/test environment does not run Express backend
+        }
+      }
+
+      try {
+        const statusRes = await fetch("/api/tools/secrets/status", {
+          signal: typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+            ? AbortSignal.timeout(5000)
+            : undefined,
+        });
+        if (!statusRes.ok) {
+          await statusRes.body?.cancel?.().catch(() => {});
+          return;
+        }
+        const statusData = await statusRes.json().catch(() => null);
+        const statuses: Record<string, { configured?: boolean; hint?: string }> =
+          statusData && typeof statusData === "object" && !Array.isArray(statusData) && statusData.secrets
+            ? statusData.secrets
+            : {};
+        if (cancelled) return;
+        setAppSettings((prev) => {
+          const currentAddons = prev.customApiAddons || [];
+          if (currentAddons.length === 0) return prev;
+          let changed = false;
+          const nextAddons = currentAddons.map((addon) => {
+            const st = statuses[addon.id];
+            const configured = Boolean(st?.configured);
+            const hint = st?.hint || "";
+            if (Boolean(addon.secretConfigured) !== configured || (addon.secretHint || "") !== hint) {
+              changed = true;
+              return {
+                ...addon,
+                secretConfigured: configured || undefined,
+                secretHint: hint || undefined,
+              };
+            }
+            return addon;
+          });
+          return changed ? { ...prev, customApiAddons: nextAddons } : prev;
+        });
+      } catch {
+        // Ignore network errors when running static build/tests
+      }
+    };
+
+    void syncToolSecrets();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const [params, setParams] = useState<GenerationParams>(() =>
     applyModelSpecificParams({
@@ -187,7 +267,7 @@ export default function App() {
   ]);
   const [allThinkingLevel, setAllThinkingLevel] = useState<string>("none");
   const [allTemperature, setAllTemperature] = useState<number>(1);
-  const [allMaxTokens, setAllMaxTokens] = useState<number>(8192);
+  const [allMaxTokens, setAllMaxTokens] = useState<number>(65536);
   const [allTopP, setAllTopP] = useState<number>(0.95);
   const [benchmarkResults, setBenchmarkResults] = useState<
     Record<string, { content: string; timing?: { ttft: number; total: number; tokens?: number } }>
@@ -203,6 +283,7 @@ export default function App() {
   const [isBranchTreeOpen, setIsBranchTreeOpen] = useState(false);
   const [isOpenSourceInterfacesOpen, setIsOpenSourceInterfacesOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [settingsInitialSection, setSettingsInitialSection] = useState<string | null>(null);
   const [isModelHubOpen, setIsModelHubOpen] = useState(false);
   const [modelHubActiveProvider, setModelHubActiveProvider] = useState<string>("all");
   const [isPromptLibraryOpen, setIsPromptLibraryOpen] = useState(false);
@@ -407,6 +488,17 @@ export default function App() {
     setHasWorkspaceFiles(false);
     setHasActiveServerUrl(false);
     setRightSidebarTab("session");
+  }, []);
+
+  const handleOpenExecutableFunctions = useCallback(() => {
+    setSettingsSearchQuery("");
+    setSettingsInitialSection("integrations");
+    setIsSettingsOpen(true);
+    window.dispatchEvent(
+      new CustomEvent("workspace-scroll-settings-section", {
+        detail: { sectionId: "integrations" },
+      })
+    );
   }, []);
 
   useEffect(() => {
@@ -952,6 +1044,7 @@ export default function App() {
       indexedChunkCount: vectorIndex.getCount(),
       promptQueue,
       setPromptQueue,
+      onOpenKnowledgeHub: () => setIsKnowledgeHubOpen(true),
     }),
     [
       isGenerating,
@@ -1510,6 +1603,8 @@ export default function App() {
                 setStopSequenceInput={setStopSequenceInput}
                 addStopSequence={shell.addStopSequence}
                 removeStopSequence={shell.removeStopSequence}
+                customApiAddons={appSettings.customApiAddons}
+                onOpenExecutableFunctions={handleOpenExecutableFunctions}
               />
             </Suspense>
           )}
@@ -1523,7 +1618,12 @@ export default function App() {
           regeneratePopupIndex={regeneratePopupIndex}
           executeRerunWithStyle={chatStream.executeRerunWithStyle}
           isSettingsOpen={isSettingsOpen}
-          setIsSettingsOpen={setIsSettingsOpen}
+          setIsSettingsOpen={(open) => {
+            setIsSettingsOpen(open);
+            if (!open) setSettingsInitialSection(null);
+          }}
+          settingsInitialSection={settingsInitialSection}
+          onSettingsInitialSectionHandled={() => setSettingsInitialSection(null)}
           appSettings={appSettings}
           setAppSettings={setAppSettings}
           settingsSearchQuery={settingsSearchQuery}

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { lazy, Suspense } from "react";
+import React, { lazy, Suspense, useEffect, useState } from "react";
 import {
   Bookmark,
   Copy,
@@ -88,6 +88,8 @@ export interface WorkspaceOverlaysProps {
   // Settings Dialog
   isSettingsOpen: boolean;
   setIsSettingsOpen: (open: boolean) => void;
+  settingsInitialSection?: string | null;
+  onSettingsInitialSectionHandled?: () => void;
   appSettings: any;
   setAppSettings: React.Dispatch<React.SetStateAction<any>>;
   settingsSearchQuery: string;
@@ -267,6 +269,8 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
   executeRerunWithStyle,
   isSettingsOpen,
   setIsSettingsOpen,
+  settingsInitialSection,
+  onSettingsInitialSectionHandled,
   appSettings,
   setAppSettings,
   settingsSearchQuery,
@@ -384,6 +388,26 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
   handleDeleteProject,
   handleExportProject,
 }) => {
+  const [isDarkTheme, setIsDarkTheme] = useState<boolean>(() =>
+    typeof document !== "undefined"
+      ? document.documentElement.classList.contains("dark")
+      : true
+  );
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const syncTheme = () => {
+      setIsDarkTheme(document.documentElement.classList.contains("dark"));
+    };
+    syncTheme();
+    const observer = new MutationObserver(syncTheme);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["class"],
+    });
+    return () => observer.disconnect();
+  }, []);
+
   const gitOpenTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const storageScrollTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -528,6 +552,8 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
           <SettingsDialog
             open={isSettingsOpen}
             onOpenChange={setIsSettingsOpen}
+            initialSectionId={settingsInitialSection}
+            onInitialSectionHandled={onSettingsInitialSectionHandled}
             appSettings={appSettings}
             setAppSettings={setAppSettings}
             settingsSearchQuery={settingsSearchQuery}
@@ -979,7 +1005,7 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
         </Suspense>
       )}
 
-      <Toaster position="bottom-right" />
+      <Toaster position="bottom-right" theme={isDarkTheme ? "dark" : "light"} />
     </>
   );
 };

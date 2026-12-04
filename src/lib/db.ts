@@ -81,6 +81,8 @@ export interface GenerationParams {
   enableGraphing?: boolean;
   enableHtmlWidget?: boolean;
   enableWorkspaceDocs?: boolean;
+  structuredOutputEnabled?: boolean;
+  responseSchemaJson?: string;
 }
 
 export interface ChatSession {

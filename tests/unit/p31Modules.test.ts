@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import JSZip from "jszip";
-import { parseAcceptEncoding, sanitizeMcpHeaders } from "@/lib/serverSecurity";
+import { parseAcceptEncoding, prepareCustomApiRequest, sanitizeMcpHeaders } from "@/lib/serverSecurity";
 import { assemblePromptContext } from "@/lib/promptContext";
 import { InBrowserGit } from "@/lib/gitEngine";
 import { triggerBlobDownload } from "@/lib/workspaceArchive";
@@ -166,13 +166,30 @@ describe("P31 Audit: HTTP Negotiation, Git/Prompt Hardening, Export Deferral & U
     expect(revokeSpy).toHaveBeenCalledWith("blob:p31-mock");
   });
 
-  it("cancels unread error bodies and strips CRLF headers in Custom API toolExecutor calls", async () => {
+  it("routes Custom API toolExecutor calls via /api/tools/execute without client secrets and strips CRLF headers in prepareCustomApiRequest", async () => {
+    const prepared = prepareCustomApiRequest(
+      {
+        url: "https://example.com/weather",
+        method: "GET",
+        apiKeyLocation: "header",
+        apiKeyHeaderName: "X-Api\r\n-Key",
+        apiKeyValue: "secret\r\nvalue",
+      },
+      { q: "nyc" }
+    );
+    expect(prepared.headers["X-Api-Key"]).toBe("secretvalue");
+
     const cancelMock = vi.fn().mockResolvedValue(undefined);
     const fetchMock = vi.fn().mockResolvedValue({
       ok: false,
       status: 502,
       statusText: "Bad Gateway",
-      body: { cancel: cancelMock },
+      body: {
+        getReader: () => ({
+          read: vi.fn().mockResolvedValue({ done: true, value: undefined }),
+          cancel: cancelMock,
+        }),
+      },
     });
 
     const res = await executeSingleAgentToolCall(
@@ -201,8 +218,17 @@ describe("P31 Audit: HTTP Negotiation, Git/Prompt Hardening, Export Deferral & U
     );
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [, init] = fetchMock.mock.calls[0];
-    expect(init.headers["X-Api-Key"]).toBe("secretvalue");
+    const [targetUrl, init] = fetchMock.mock.calls[0];
+    expect(targetUrl).toBe("/api/tools/execute");
+    const sentBody = JSON.parse(String(init.body));
+    expect(sentBody).toMatchObject({
+      toolId: "api-1",
+      url: "https://example.com/weather",
+      method: "GET",
+      args: { q: "nyc" },
+    });
+    expect(sentBody.apiKeyValue).toBeUndefined();
+    expect(JSON.stringify(sentBody)).not.toContain("secret");
     expect(init.signal).toBeDefined();
     expect(cancelMock).toHaveBeenCalledTimes(1);
     expect(res.error).toContain("API HTTP Error: 502");
