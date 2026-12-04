@@ -17,6 +17,7 @@ interface SystemToggleItem {
     | "sysIncludeSteeringPrompt"
     | "sysIncludeWorkspaceDocs"
     | "sysIncludeAgenticDirective"
+    | "sysIncludeArtifactDirective"
     | "sysIncludeKnowledgeMentions"
     | "sysIncludeDraftContext"
     | "sysIncludeProjectContext"
@@ -59,6 +60,14 @@ export const SYSTEM_INSTRUCTION_ELEMENTS: SystemToggleItem[] = [
     badge: "Agent Mode",
     description:
       "Instructs the model to iterate directly via Pyodide Python and WebContainer tools whenever Agentic Mode is active.",
+    group: "core",
+  },
+  {
+    key: "sysIncludeArtifactDirective",
+    title: "Artifact Creation Format Directive",
+    badge: "<artifact>",
+    description:
+      "Concisely instructs the model how to wrap standalone apps, UIs, diagrams, scripts, and documents in <artifact> tags without bloating casual chats.",
     group: "core",
   },
   {
@@ -115,7 +124,7 @@ export const SettingsSystemPromptSection: React.FC<SettingsSystemPromptSectionPr
         next[item.key] = true;
       }
       setAppSettings(next);
-      toast.success("All 9 system instruction elements enabled.");
+      toast.success(`All ${SYSTEM_INSTRUCTION_ELEMENTS.length} system instruction elements enabled.`);
     };
 
     const handleBaseOnly = () => {

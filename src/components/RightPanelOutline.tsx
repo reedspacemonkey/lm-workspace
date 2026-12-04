@@ -3,6 +3,7 @@ import { FileText, Image as ImageIcon, Search, X } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { BespokeTOCIcon } from "@/components/CustomIcons";
 import type { Message } from "@/services/geminiService";
+import { stripArtifactTagsForPreview } from "@/lib/docWorkstation";
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
 
@@ -162,7 +163,7 @@ export const RightPanelOutline: React.FC<RightPanelOutlineProps> = memo(
                   </div>
 
                   <p className="text-[11px] text-foreground/85 font-normal line-clamp-2 leading-relaxed mb-1 font-sans">
-                    {msg.content || "Empty content draft."}
+                    {stripArtifactTagsForPreview(msg.content) || "Empty content draft."}
                   </p>
 
                   {hasFiles && (

@@ -70,6 +70,7 @@ export interface AppSettings {
   sysIncludeSteeringPrompt: boolean;
   sysIncludeWorkspaceDocs: boolean;
   sysIncludeAgenticDirective: boolean;
+  sysIncludeArtifactDirective: boolean;
   sysIncludeKnowledgeMentions: boolean;
   sysIncludeDraftContext: boolean;
   sysIncludeProjectContext: boolean;
@@ -139,6 +140,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   sysIncludeSteeringPrompt: true,
   sysIncludeWorkspaceDocs: true,
   sysIncludeAgenticDirective: true,
+  sysIncludeArtifactDirective: true,
   sysIncludeKnowledgeMentions: true,
   sysIncludeDraftContext: true,
   sysIncludeProjectContext: true,
@@ -200,6 +202,10 @@ export function normalizeAppSettings(raw?: Partial<AppSettings> | null): AppSett
 
   if (typeof merged.enableGraphingTool !== "boolean") {
     merged.enableGraphingTool = true;
+  }
+
+  if (typeof merged.sysIncludeArtifactDirective !== "boolean") {
+    merged.sysIncludeArtifactDirective = true;
   }
 
   // Align & migrate legacy input/attachment/history enum values

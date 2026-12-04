@@ -19,8 +19,8 @@ import {
 import { SettingsDialog } from "@/components/SettingsDialog";
 
 describe("P21 Modules: System Instruction Toggles, Math Sanitization & Settings Hook Integrity", () => {
-  it("exposes all 9 granular system instruction toggles defaulting to true", () => {
-    expect(SYSTEM_INSTRUCTION_ELEMENTS).toHaveLength(9);
+  it("exposes all 10 granular system instruction toggles defaulting to true", () => {
+    expect(SYSTEM_INSTRUCTION_ELEMENTS).toHaveLength(10);
     const normalized = normalizeAppSettings(null);
     for (const item of SYSTEM_INSTRUCTION_ELEMENTS) {
       expect(DEFAULT_APP_SETTINGS[item.key]).toBe(true);
@@ -208,7 +208,7 @@ describe("P21 Modules: System Instruction Toggles, Math Sanitization & Settings 
         })
       );
       expect(sectionHtml).toContain("System Instruction Elements");
-      expect(sectionHtml).toContain("9 / 9 active");
+      expect(sectionHtml).toContain("10 / 10 active");
 
       const dialogHtml = renderToString(
         React.createElement(SettingsDialog, {

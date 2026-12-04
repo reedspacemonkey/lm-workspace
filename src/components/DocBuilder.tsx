@@ -12,6 +12,11 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import { cn, copyToClipboard } from "@/lib/utils";
 import { toast } from "sonner";
 import {
@@ -40,9 +45,21 @@ import {
   Package,
   GitBranch,
   FolderGit2,
+  Pencil,
+  Send,
+  Maximize2,
+  Minimize2,
+  Terminal,
+  Loader2,
+  GitCompare,
 } from "lucide-react";
 import { createYjsDraftBinding, type YjsDraftBinding } from "@/lib/yjsDraft";
 import { triggerBlobDownload } from "@/lib/workspaceArchive";
+import { classifyCodeLanguage } from "@/lib/codeBlockActions";
+import {
+  ArtifactPreviewSurface,
+  formatArtifactExtension,
+} from "@/components/ArtifactRenderer";
 import {
   type ChatArtifact,
   type DocCheckpoint,
@@ -50,13 +67,19 @@ import {
   type DocStyle,
   type DocType,
   DOC_WORKSTATION_TEMPLATES,
+  buildArtifactCommentsPrompt,
   detectDocTypeFromContent,
   extractChatArtifacts,
+  getArtifactTypeDisplayLabel,
+  getDefaultArtifactSurfaceView,
+  groupSessionArtifacts,
+  inferArtifactTitle,
+  mapArtifactLanguageToDocType,
+  normalizeArtifactLanguage,
   parseDocElements,
   parseDocSlides,
   buildLatexPackageFiles,
   wrapLatexDocumentSource,
-  buildDocSandboxSrcdoc,
   renderDocPrintHtml,
   computeArtifactDiffPair,
   parseDocCheckpoints,
@@ -64,6 +87,14 @@ import {
 import type { ChatSession, Message } from "@/lib/db";
 
 export type { DocCheckpoint };
+
+export interface RequestedArtifactTarget {
+  code: string;
+  language: string;
+  title?: string;
+  identifier?: string;
+  nonce: number;
+}
 
 const ReactDiffViewer = lazy(() => import("react-diff-viewer-continued"));
 
@@ -105,6 +136,10 @@ interface DocBuilderProps {
   sessions: ChatSession[];
   messages?: Message[];
   currentSessionId: string | null;
+  requestedArtifact?: RequestedArtifactTarget | null;
+  onSendCommentsToChat?: (prompt: string) => void;
+  isPanelExpanded?: boolean;
+  onTogglePanelExpanded?: () => void;
 }
 
 const ARTIFACT_TYPE_META: Record<
@@ -238,6 +273,7 @@ const DocBuilderEquation = memo(function DocBuilderEquation({ raw }: { raw: stri
 
 interface DocBuilderInteractiveBlockProps {
   el: DocElement;
+  isEditMode: boolean;
   isEditing: boolean;
   editingText: string;
   docType: DocType;
@@ -249,6 +285,7 @@ interface DocBuilderInteractiveBlockProps {
 
 const DocBuilderInteractiveBlock = memo(function DocBuilderInteractiveBlock({
   el,
+  isEditMode,
   isEditing,
   editingText,
   docType,
@@ -257,7 +294,7 @@ const DocBuilderInteractiveBlock = memo(function DocBuilderInteractiveBlock({
   onEditChange,
   onFinishEdit,
 }: DocBuilderInteractiveBlockProps) {
-  if (isEditing) {
+  if (isEditMode && isEditing) {
     return (
       <div className="p-3 border border-amber-500/30 bg-amber-500/[0.02] rounded-xl my-2 flex flex-col gap-2 relative text-left">
         <div className="flex items-center justify-between">
@@ -394,6 +431,10 @@ const DocBuilderInteractiveBlock = memo(function DocBuilderInteractiveBlock({
     );
   }
 
+  if (!isEditMode) {
+    return <div className="relative select-text">{innerContent}</div>;
+  }
+
   return (
     <div
       className="relative group/block cursor-pointer hover:bg-primary/[0.03] p-1.5 -m-1.5 rounded-lg border border-transparent hover:border-border/50 transition-all duration-150 select-text"
@@ -403,7 +444,6 @@ const DocBuilderInteractiveBlock = memo(function DocBuilderInteractiveBlock({
         }
         onStartEdit(el.id, el.raw);
       }}
-      title="Click to edit this section inline"
     >
       <span className="absolute right-1 top-1 hidden group-hover/block:flex items-center gap-1 bg-background/90 text-muted-foreground text-[11px] font-medium px-1.5 py-0.5 rounded-md border border-border/50 select-none">
         Edit
@@ -420,14 +460,22 @@ export const DocBuilder = ({
   sessions,
   messages,
   currentSessionId,
+  requestedArtifact,
+  onSendCommentsToChat,
+  isPanelExpanded = false,
+  onTogglePanelExpanded,
 }: DocBuilderProps) => {
   const [docType, setDocType] = useState<DocType>("markdown");
   const [docContent, setDocContent] = useState("");
-  const [surfaceView, setSurfaceView] = useState<"preview" | "source" | "diff" | "annotate">("preview");
+  const [surfaceView, setSurfaceView] = useState<
+    "preview" | "source" | "terminal" | "diff" | "annotate"
+  >("preview");
+  const [isEditMode, setIsEditMode] = useState(false);
   const [diffSplitView, setDiffSplitView] = useState(false);
   const [selectedElementId, setSelectedElementId] = useState<string | null>(null);
   const [comments, setComments] = useState<Record<string, string[]>>({});
   const [newCommentText, setNewCommentText] = useState("");
+  const [generalCommentText, setGeneralCommentText] = useState("");
   const [copied, setCopied] = useState(false);
   const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -438,15 +486,18 @@ export const DocBuilder = ({
       if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
     };
   }, []);
+
   const [docStyle, setDocStyle] = useState<DocStyle>("swiss");
   const [latexPreviewMode, setLatexPreviewMode] = useState<"compiled" | "source">("compiled");
 
-  // Chat artifact selection state
+  // Session artifacts selection state
   const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null);
+  const [focusedExternalArtifact, setFocusedExternalArtifact] = useState<ChatArtifact | null>(null);
   const [isManualBlank, setIsManualBlank] = useState(false);
   const isManualBlankRef = useRef(false);
   isManualBlankRef.current = isManualBlank;
   const prevArtifactCountRef = useRef<number>(0);
+  const lastHandledRequestNonceRef = useRef<number | null>(null);
 
   // Inline interactive editing state
   const [editingElementId, setEditingElementId] = useState<string | null>(null);
@@ -528,14 +579,28 @@ export const DocBuilder = ({
     [extractionMessages, activeDraft]
   );
 
+  const artifactGroups = useMemo(
+    () => groupSessionArtifacts(chatArtifacts),
+    [chatArtifacts]
+  );
+
   const activeArtifact = useMemo(() => {
-    if (isManualBlank || chatArtifacts.length === 0) return null;
+    if (isManualBlank || focusedExternalArtifact || chatArtifacts.length === 0) return null;
     if (selectedArtifactId) {
       const found = chatArtifacts.find((a) => a.id === selectedArtifactId);
       if (found) return found;
     }
     return chatArtifacts[chatArtifacts.length - 1];
-  }, [chatArtifacts, selectedArtifactId, isManualBlank]);
+  }, [chatArtifacts, selectedArtifactId, isManualBlank, focusedExternalArtifact]);
+
+  const displayedArtifact = focusedExternalArtifact || activeArtifact;
+
+  const activeGroup = useMemo(() => {
+    if (!activeArtifact) return null;
+    return (
+      artifactGroups.find((g) => g.versions.some((v) => v.id === activeArtifact.id)) || null
+    );
+  }, [artifactGroups, activeArtifact]);
 
   // Reset manual selection only when navigating away from a prior session (preserve null -> new session auto-save)
   const prevSessionIdForResetRef = useRef<string | null>(currentSessionId);
@@ -546,7 +611,10 @@ export const DocBuilder = ({
       return;
     }
     setIsManualBlank(false);
+    setFocusedExternalArtifact(null);
     setSelectedArtifactId(null);
+    setIsEditMode(false);
+    setEditingElementId(null);
     prevArtifactCountRef.current = 0;
   }, [currentSessionId]);
 
@@ -555,11 +623,85 @@ export const DocBuilder = ({
     if (chatArtifacts.length > prevArtifactCountRef.current) {
       const newest = chatArtifacts[chatArtifacts.length - 1];
       setIsManualBlank(false);
+      setFocusedExternalArtifact(null);
       setSelectedArtifactId(newest.id);
-      setSurfaceView("preview");
+      setIsEditMode(false);
+      setEditingElementId(null);
+      setSurfaceView(getDefaultArtifactSurfaceView(newest));
     }
     prevArtifactCountRef.current = chatArtifacts.length;
   }, [chatArtifacts]);
+
+  // Respond to clicking an inline Artifact Card or code block preview in chat messages
+  useEffect(() => {
+    if (!requestedArtifact) return;
+    if (lastHandledRequestNonceRef.current === requestedArtifact.nonce) return;
+    lastHandledRequestNonceRef.current = requestedArtifact.nonce;
+
+    const targetCode = requestedArtifact.code.trim();
+    const targetIdentifier = requestedArtifact.identifier?.trim().toLowerCase();
+    const targetTitle = requestedArtifact.title?.trim().toLowerCase();
+
+    let matched: ChatArtifact | undefined;
+    if (targetIdentifier) {
+      const candidates = chatArtifacts.filter(
+        (a) => a.identifier?.trim().toLowerCase() === targetIdentifier
+      );
+      matched =
+        candidates.find((a) => a.content.trim() === targetCode) ||
+        candidates[candidates.length - 1];
+    }
+    if (!matched && targetTitle) {
+      const candidates = chatArtifacts.filter(
+        (a) => a.title.trim().toLowerCase() === targetTitle
+      );
+      matched =
+        candidates.find((a) => a.content.trim() === targetCode) ||
+        candidates[candidates.length - 1];
+    }
+    if (!matched && targetCode) {
+      matched = [...chatArtifacts].reverse().find((a) => a.content.trim() === targetCode);
+    }
+
+    if (matched) {
+      setIsManualBlank(false);
+      setFocusedExternalArtifact(null);
+      setSelectedArtifactId(matched.id);
+      setDocContent(matched.content);
+      setDocType(matched.docType);
+      setIsEditMode(false);
+      setEditingElementId(null);
+      setSurfaceView(getDefaultArtifactSurfaceView(matched));
+      return;
+    }
+
+    const normLang = normalizeArtifactLanguage(requestedArtifact.language);
+    const derivedDocType = mapArtifactLanguageToDocType(normLang, requestedArtifact.code);
+    const derivedTitle =
+      requestedArtifact.title?.trim() || inferArtifactTitle(requestedArtifact.code, normLang, 1);
+    const syntheticArtifact: ChatArtifact = {
+      id: `ext-${requestedArtifact.nonce}`,
+      identifier: requestedArtifact.identifier || derivedTitle.toLowerCase(),
+      title: derivedTitle,
+      docType: derivedDocType,
+      language: normLang,
+      content: requestedArtifact.code,
+      version: 1,
+      sourceRole: "model",
+      timestamp: Date.now(),
+    };
+    setIsManualBlank(false);
+    setSelectedArtifactId(null);
+    setFocusedExternalArtifact(syntheticArtifact);
+    setDocContent(syntheticArtifact.content);
+    setDocType(syntheticArtifact.docType);
+    setIsEditMode(false);
+    setEditingElementId(null);
+    const { isNodeOrShell } = classifyCodeLanguage(normLang);
+    setSurfaceView(
+      isNodeOrShell ? "terminal" : getDefaultArtifactSurfaceView(syntheticArtifact)
+    );
+  }, [requestedArtifact, chatArtifacts]);
 
   // Bind Yjs CRDT collaborative session only when an active chat session exists
   useEffect(() => {
@@ -617,16 +759,16 @@ export const DocBuilder = ({
   // Sync editor content from active chat artifact or explicit user draft
   useEffect(() => {
     if (isManualBlank) return;
-    if (activeArtifact) {
-      setDocContent(activeArtifact.content);
+    if (displayedArtifact) {
+      setDocContent(displayedArtifact.content);
       if (
         !isApplyingRemoteYjsRef.current &&
         yjsBindingRef.current &&
-        yjsBindingRef.current.getText() !== activeArtifact.content
+        yjsBindingRef.current.getText() !== displayedArtifact.content
       ) {
-        yjsBindingRef.current.setLocalText(activeArtifact.content);
+        yjsBindingRef.current.setLocalText(displayedArtifact.content);
       }
-      setDocType(activeArtifact.docType);
+      setDocType(displayedArtifact.docType);
       setCurrentSlideIndex(0);
       return;
     }
@@ -647,21 +789,25 @@ export const DocBuilder = ({
       setDocContent("");
       setDocType("markdown");
     }
-  }, [activeArtifact, activeDraft, isManualBlank, sourceMessages.length]);
+  }, [displayedArtifact, activeDraft, isManualBlank, sourceMessages.length]);
 
   const handleContentChange = useCallback(
     (val: string) => {
       setDocContent(val);
+      if (focusedExternalArtifact) {
+        setFocusedExternalArtifact((prev) => (prev ? { ...prev, content: val } : prev));
+      }
       yjsBindingRef.current?.setLocalText(val);
       if (onUpdateDraft) {
         onUpdateDraft(val);
       }
     },
-    [onUpdateDraft]
+    [onUpdateDraft, focusedExternalArtifact]
   );
 
   const handleSelectArtifact = (artifact: ChatArtifact) => {
     setIsManualBlank(false);
+    setFocusedExternalArtifact(null);
     setSelectedArtifactId(artifact.id);
     setDocContent(artifact.content);
     if (yjsBindingRef.current && yjsBindingRef.current.getText() !== artifact.content) {
@@ -669,11 +815,14 @@ export const DocBuilder = ({
     }
     setDocType(artifact.docType);
     setCurrentSlideIndex(0);
-    setSurfaceView("preview");
+    setIsEditMode(false);
+    setEditingElementId(null);
+    setSurfaceView(getDefaultArtifactSurfaceView(artifact));
   };
 
   const handleStartNewDoc = (type: DocType = "markdown", withSampleTemplate = false) => {
     setIsManualBlank(true);
+    setFocusedExternalArtifact(null);
     setSelectedArtifactId(null);
     setDocType(type);
     setCurrentSlideIndex(0);
@@ -691,6 +840,7 @@ export const DocBuilder = ({
     if (onUpdateDraft && (starter.length > 0 || activeDraft.length > 0)) {
       onUpdateDraft(starter);
     }
+    setIsEditMode(true);
     setSurfaceView(withSampleTemplate ? "preview" : "source");
   };
 
@@ -748,6 +898,24 @@ export const DocBuilder = ({
     toast.success("Checkpoint removed");
   };
 
+  const effectiveLanguage = useMemo(() => {
+    if (displayedArtifact?.language) return normalizeArtifactLanguage(displayedArtifact.language);
+    return docType;
+  }, [displayedArtifact?.language, docType]);
+
+  const langClassification = useMemo(
+    () => classifyCodeLanguage(effectiveLanguage),
+    [effectiveLanguage]
+  );
+
+  const isSandboxPreviewSurface =
+    docType === "html_jsx" ||
+    effectiveLanguage === "graph" ||
+    langClassification.isWebArtifact ||
+    langClassification.isPython;
+
+  const isNodeTerminalSupported = langClassification.isNodeOrShell;
+
   const parsedElements = useMemo(
     () => parseDocElements(docContent, docType),
     [docContent, docType]
@@ -783,7 +951,6 @@ export const DocBuilder = ({
     [parsedElements, handleContentChange]
   );
 
-  // Safe snippet text injection at the cursor position inside raw textarea
   const insertSnippet = (snippet: string) => {
     const textarea = document.getElementById("markup-textarea") as HTMLTextAreaElement;
     if (textarea) {
@@ -829,6 +996,25 @@ export const DocBuilder = ({
       ...prev,
       [elId]: (prev[elId] || []).filter((_, idx) => idx !== commentIdx),
     }));
+  };
+
+  const totalBlockCommentsCount = useMemo(
+    () => Object.values(comments).reduce((sum, list) => sum + list.length, 0),
+    [comments]
+  );
+
+  const handleSendComments = () => {
+    const title = displayedArtifact?.title || (isManualBlank ? "Scratchpad Draft" : "Artifact");
+    const prompt = buildArtifactCommentsPrompt({
+      title,
+      version: displayedArtifact?.version,
+      language: effectiveLanguage,
+      identifier: displayedArtifact?.identifier,
+      parsedElements,
+      comments,
+      generalComment: generalCommentText,
+    });
+    onSendCommentsToChat?.(prompt);
   };
 
   const handleCopyText = async () => {
@@ -881,17 +1067,17 @@ export const DocBuilder = ({
         ? wrapLatexDocumentSource(docContent, enabledPackages)
         : docContent;
     const blob = new Blob([exportedText], { type: "text/plain;charset=utf-8" });
-    const ext = docType === "latex" ? "tex" : docType === "html_jsx" ? "html" : "md";
+    const ext =
+      docType === "latex"
+        ? "tex"
+        : docType === "html_jsx" && effectiveLanguage === "html_jsx"
+          ? "html"
+          : formatArtifactExtension(effectiveLanguage);
     triggerBlobDownload(
       blob,
-      `${(activeArtifact?.title || "artifact").toLowerCase().replace(/[^a-z0-9]+/g, "-")}.${ext}`
+      `${(displayedArtifact?.title || "artifact").toLowerCase().replace(/[^a-z0-9]+/g, "-")}.${ext}`
     );
   };
-
-  const sandboxSrcDoc = useMemo(
-    () => (docType === "html_jsx" && docContent.trim() ? buildDocSandboxSrcdoc(docContent) : ""),
-    [docType, docContent]
-  );
 
   const artifactDiffPair = useMemo(
     () => computeArtifactDiffPair(chatArtifacts, activeArtifact?.id, docContent, activeDraft),
@@ -902,18 +1088,22 @@ export const DocBuilder = ({
     typeof document !== "undefined" && document.documentElement.classList.contains("dark");
 
   const hasContent = docContent.trim().length > 0;
-  const showDocWorkspace = isManualBlank || hasContent || chatArtifacts.length > 0;
+  const showDocWorkspace =
+    isManualBlank ||
+    hasContent ||
+    chatArtifacts.length > 0 ||
+    focusedExternalArtifact !== null;
   const TypeMeta = ARTIFACT_TYPE_META[docType];
   const TypeIcon = TypeMeta.Icon;
 
   return (
-    <div className="flex flex-col h-full bg-background text-xs text-left rounded-xl border border-border/50 overflow-hidden shadow-xs min-w-0">
+    <div className="flex flex-col h-full bg-background text-xs text-left rounded-xl border border-border/50 overflow-hidden shadow-xs min-w-0 relative">
       {showDocWorkspace && (
         <div className="shrink-0 border-b border-border/50 bg-muted/20">
-          {/* Row 1: Artifact Switcher / Title + Compact File Actions */}
+          {/* Row 1: Grouped Session Artifact Selector + Export / Git / Expand Controls */}
           <div className="px-2.5 py-1.5 flex items-center justify-between gap-2 min-w-0">
             <div className="flex items-center gap-1.5 min-w-0 flex-1">
-              {chatArtifacts.length > 0 ? (
+              {artifactGroups.length > 0 || focusedExternalArtifact ? (
                 <DropdownMenu>
                   <DropdownMenuTrigger
                     render={
@@ -921,45 +1111,65 @@ export const DocBuilder = ({
                         type="button"
                         className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-background border border-border/60 hover:border-border text-xs font-medium text-foreground max-w-full min-w-0 transition-colors cursor-pointer"
                       >
-                        <TypeIcon className="w-3.5 h-3.5 text-primary shrink-0" />
+                        {displayedArtifact?.isStreaming ? (
+                          <Loader2 className="w-3.5 h-3.5 text-primary animate-spin shrink-0" />
+                        ) : (
+                          <TypeIcon className="w-3.5 h-3.5 text-primary shrink-0" />
+                        )}
                         <span className="truncate">
-                          {isManualBlank ? "New Document" : activeArtifact?.title || "Artifact"}
+                          {isManualBlank
+                            ? "Scratchpad Draft"
+                            : displayedArtifact?.title || "Artifact"}
                         </span>
-                        {!isManualBlank && activeArtifact && (
+                        {!isManualBlank && displayedArtifact && (
                           <span className="text-[11px] font-mono text-muted-foreground shrink-0">
-                            v{activeArtifact.version}
+                            v{displayedArtifact.version}
                           </span>
                         )}
                         <ChevronDown className="w-3 h-3 text-muted-foreground shrink-0" />
                       </button>
                     }
                   />
-                  <DropdownMenuContent align="start" className="w-64 max-h-80 overflow-y-auto scrollbar-custom">
+                  <DropdownMenuContent
+                    align="start"
+                    className="w-72 max-h-80 overflow-y-auto scrollbar-custom"
+                  >
                     <DropdownMenuGroup>
                       <DropdownMenuLabel className="text-[11px] text-muted-foreground font-medium">
-                        Created in This Chat ({chatArtifacts.length})
+                        Session Artifacts ({artifactGroups.length})
                       </DropdownMenuLabel>
                     </DropdownMenuGroup>
                     <DropdownMenuSeparator />
-                    {chatArtifacts.map((art) => {
-                      const Meta = ARTIFACT_TYPE_META[art.docType];
+                    {artifactGroups.map((group) => {
+                      const Meta = ARTIFACT_TYPE_META[group.docType];
                       const Icon = Meta.Icon;
-                      const isCurrent = !isManualBlank && activeArtifact?.id === art.id;
+                      const isCurrentGroup =
+                        !isManualBlank &&
+                        !focusedExternalArtifact &&
+                        activeGroup?.key === group.key;
                       return (
                         <DropdownMenuItem
-                          key={art.id}
-                          onClick={() => handleSelectArtifact(art)}
+                          key={group.key}
+                          onClick={() => handleSelectArtifact(group.latest)}
                           className={cn(
                             "flex items-center justify-between gap-2 text-xs cursor-pointer py-2",
-                            isCurrent && "bg-primary/10 text-primary font-medium"
+                            isCurrentGroup && "bg-primary/10 text-primary font-medium"
                           )}
                         >
-                          <div className="flex items-center gap-2 min-w-0">
+                          <div className="flex items-center gap-2 min-w-0 flex-1">
                             <Icon className="w-3.5 h-3.5 shrink-0 opacity-80" />
-                            <span className="truncate">{art.title}</span>
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate">{group.title}</div>
+                              <div className="text-[11px] text-muted-foreground truncate">
+                                {getArtifactTypeDisplayLabel(group.docType, group.language)}
+                                {group.versions.length > 1
+                                  ? ` · ${group.versions.length} versions`
+                                  : ""}
+                              </div>
+                            </div>
                           </div>
                           <span className="text-[11px] font-mono text-muted-foreground shrink-0">
-                            v{art.version}
+                            v{group.latest.version}
                           </span>
                         </DropdownMenuItem>
                       );
@@ -967,102 +1177,206 @@ export const DocBuilder = ({
                     <DropdownMenuSeparator />
                     <DropdownMenuItem
                       onClick={() => handleStartNewDoc("markdown", false)}
-                      className="text-xs cursor-pointer flex items-center gap-2"
+                      className="text-xs cursor-pointer flex items-center gap-2 text-muted-foreground"
                     >
                       <Plus className="w-3.5 h-3.5 text-primary" />
-                      New Document
+                      Open Scratchpad (/draft)
                     </DropdownMenuItem>
                   </DropdownMenuContent>
                 </DropdownMenu>
               ) : (
                 <div className="flex items-center gap-1.5 px-1 text-xs font-medium text-foreground min-w-0">
                   <TypeIcon className="w-3.5 h-3.5 text-primary shrink-0" />
-                  <span className="truncate">Draft Document</span>
+                  <span className="truncate">Scratchpad Draft</span>
                 </div>
               )}
             </div>
 
             <div className="flex items-center gap-0.5 shrink-0">
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                className="h-7 w-7 rounded-lg text-muted-foreground hover:text-foreground"
-                title="Create new document"
-                aria-label="Create new document"
-                onClick={() => handleStartNewDoc("markdown", false)}
-              >
-                <Plus className="w-3.5 h-3.5" />
-              </Button>
               {hasContent && (
                 <>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="h-7 w-7 rounded-lg text-muted-foreground hover:text-foreground"
-                    title="Copy artifact content"
-                    aria-label="Copy artifact content"
-                    onClick={handleCopyText}
-                  >
-                    {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="h-7 w-7 rounded-lg text-muted-foreground hover:text-foreground"
-                    title="Download file"
-                    aria-label="Download artifact file"
-                    onClick={handleExportHTML}
-                  >
-                    <FileDown className="w-3.5 h-3.5" />
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="h-7 w-7 rounded-lg text-muted-foreground hover:text-foreground"
-                    title="Print / Export PDF"
-                    aria-label="Print or export PDF"
-                    onClick={handleExportPDF}
-                  >
-                    <Printer className="w-3.5 h-3.5" />
-                  </Button>
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          className="h-7 w-7 rounded-lg text-muted-foreground hover:text-foreground"
+                          aria-label="Copy artifact content"
+                          onClick={handleCopyText}
+                        >
+                          {copied ? (
+                            <Check className="w-3.5 h-3.5 text-emerald-500" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" />
+                          )}
+                        </Button>
+                      }
+                    />
+                    <TooltipContent>Copy artifact</TooltipContent>
+                  </Tooltip>
+
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          className="h-7 w-7 rounded-lg text-muted-foreground hover:text-foreground"
+                          aria-label="Download artifact file"
+                          onClick={handleExportHTML}
+                        >
+                          <FileDown className="w-3.5 h-3.5" />
+                        </Button>
+                      }
+                    />
+                    <TooltipContent>Download file</TooltipContent>
+                  </Tooltip>
+
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          className="h-7 w-7 rounded-lg text-muted-foreground hover:text-foreground"
+                          aria-label="Print or export PDF"
+                          onClick={handleExportPDF}
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                        </Button>
+                      }
+                    />
+                    <TooltipContent>Print / Export PDF</TooltipContent>
+                  </Tooltip>
+
                   {docType === "latex" && (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon"
-                      className="h-7 w-7 rounded-lg text-muted-foreground hover:text-foreground"
-                      title="Export LaTeX Package (.zip)"
-                      aria-label="Export LaTeX Package zip"
-                      onClick={handleExportLatexPackage}
-                    >
-                      <Package className="w-3.5 h-3.5 text-purple-500" />
-                    </Button>
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            className="h-7 w-7 rounded-lg text-muted-foreground hover:text-foreground"
+                            aria-label="Export LaTeX Package zip"
+                            onClick={handleExportLatexPackage}
+                          >
+                            <Package className="w-3.5 h-3.5 text-purple-500" />
+                          </Button>
+                        }
+                      />
+                      <TooltipContent>Export LaTeX Package (.zip)</TooltipContent>
+                    </Tooltip>
                   )}
                 </>
               )}
-              <Button
-                type="button"
-                variant={showCheckpointsModal ? "secondary" : "ghost"}
-                size="icon"
-                className={cn(
-                  "h-7 w-7 rounded-lg text-muted-foreground hover:text-foreground",
-                  showCheckpointsModal && "text-primary bg-primary/10"
-                )}
-                title={`Checkpoints & Git (${currentGitBranch})`}
-                aria-label={`Checkpoints and Git (${currentGitBranch})`}
-                onClick={() => setShowCheckpointsModal((prev) => !prev)}
-              >
-                <FolderGit2 className="w-3.5 h-3.5" />
-              </Button>
+
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      type="button"
+                      variant={showCheckpointsModal ? "secondary" : "ghost"}
+                      size="icon"
+                      className={cn(
+                        "h-7 w-7 rounded-lg text-muted-foreground hover:text-foreground",
+                        showCheckpointsModal && "text-primary bg-primary/10"
+                      )}
+                      aria-label={`Checkpoints and Git (${currentGitBranch})`}
+                      onClick={() => setShowCheckpointsModal((prev) => !prev)}
+                    >
+                      <FolderGit2 className="w-3.5 h-3.5" />
+                    </Button>
+                  }
+                />
+                <TooltipContent>Checkpoints & Git ({currentGitBranch})</TooltipContent>
+              </Tooltip>
+
+              {onTogglePanelExpanded && (
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <Button
+                        type="button"
+                        variant={isPanelExpanded ? "secondary" : "ghost"}
+                        size="icon"
+                        className={cn(
+                          "h-7 w-7 rounded-lg text-muted-foreground hover:text-foreground",
+                          isPanelExpanded && "text-primary bg-primary/10"
+                        )}
+                        aria-label={
+                          isPanelExpanded
+                            ? "Compact Artifacts panel"
+                            : "Expand Artifacts panel"
+                        }
+                        onClick={onTogglePanelExpanded}
+                      >
+                        {isPanelExpanded ? (
+                          <Minimize2 className="w-3.5 h-3.5" />
+                        ) : (
+                          <Maximize2 className="w-3.5 h-3.5" />
+                        )}
+                      </Button>
+                    }
+                  />
+                  <TooltipContent>
+                    {isPanelExpanded ? "Compact Width" : "Expand Width"}
+                  </TooltipContent>
+                </Tooltip>
+              )}
             </div>
           </div>
 
-          {/* Row 2: Segmented View Switch + @draft Reference Action */}
-          <div className="px-2.5 py-1.5 border-t border-border/35 bg-background/60 flex items-center justify-between gap-2 min-w-0">
+          {/* Version History Strip when current Session Artifact has v1, v2, ... */}
+          {!isManualBlank &&
+            !focusedExternalArtifact &&
+            activeGroup &&
+            activeGroup.versions.length > 1 && (
+              <div className="px-2.5 py-1 border-t border-border/30 bg-background/40 flex items-center justify-between gap-2 overflow-x-auto scrollbar-none">
+                <div className="flex items-center gap-1">
+                  <span className="text-[11px] text-muted-foreground font-medium mr-1">
+                    Versions:
+                  </span>
+                  {activeGroup.versions.map((ver) => {
+                    const isSelectedVer = activeArtifact?.id === ver.id;
+                    return (
+                      <button
+                        key={ver.id}
+                        type="button"
+                        onClick={() => handleSelectArtifact(ver)}
+                        className={cn(
+                          "px-1.5 py-0.5 text-[11px] font-mono rounded-md border transition-colors cursor-pointer",
+                          isSelectedVer
+                            ? "bg-primary/10 border-primary/30 text-primary font-semibold"
+                            : "bg-background border-border/40 text-muted-foreground hover:text-foreground"
+                        )}
+                      >
+                        v{ver.version}
+                      </button>
+                    );
+                  })}
+                </div>
+                {activeArtifact && activeArtifact.version > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setSurfaceView("diff")}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-primary/25 bg-primary/5 hover:bg-primary/15 text-primary text-[11px] font-medium whitespace-nowrap cursor-pointer shrink-0"
+                  >
+                    <GitCompare className="w-3 h-3" />
+                    <span>
+                      Compare v{activeArtifact.version - 1} → v{activeArtifact.version}
+                    </span>
+                  </button>
+                )}
+              </div>
+            )}
+
+          {/* Row 2: Segmented View Switch + Opt-In Edit & Comments */}
+          <div className="px-2.5 py-1.5 border-t border-border/35 bg-background/60 flex flex-wrap items-center justify-between gap-1.5 min-w-0">
             <div className="flex items-center bg-muted/70 p-0.5 rounded-lg border border-border/40 shrink-0">
               <button
                 type="button"
@@ -1074,7 +1388,7 @@ export const DocBuilder = ({
                     : "text-muted-foreground hover:text-foreground"
                 )}
               >
-                Canvas
+                Preview
               </button>
               <button
                 type="button"
@@ -1088,6 +1402,21 @@ export const DocBuilder = ({
               >
                 Code
               </button>
+              {isNodeTerminalSupported && (
+                <button
+                  type="button"
+                  onClick={() => setSurfaceView("terminal")}
+                  className={cn(
+                    "px-2 py-0.5 text-[11px] font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap inline-flex items-center gap-1",
+                    surfaceView === "terminal"
+                      ? "bg-background text-foreground shadow-xs font-semibold"
+                      : "text-muted-foreground hover:text-foreground"
+                  )}
+                >
+                  <Terminal className="w-3 h-3" />
+                  Terminal
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setSurfaceView("diff")}
@@ -1104,17 +1433,42 @@ export const DocBuilder = ({
                 type="button"
                 onClick={() => setSurfaceView("annotate")}
                 className={cn(
-                  "px-2 py-0.5 text-[11px] font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap",
+                  "px-2 py-0.5 text-[11px] font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap inline-flex items-center gap-1",
                   surfaceView === "annotate"
                     ? "bg-background text-foreground shadow-xs font-semibold"
                     : "text-muted-foreground hover:text-foreground"
                 )}
               >
-                Notes
+                <span>Comments</span>
+                {totalBlockCommentsCount > 0 && (
+                  <span className="font-mono text-[11px] text-primary">
+                    ({totalBlockCommentsCount})
+                  </span>
+                )}
               </button>
             </div>
 
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex items-center gap-1 shrink-0">
+              {hasContent && (surfaceView === "preview" || surfaceView === "source") && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsEditMode((prev) => !prev);
+                    setEditingElementId(null);
+                  }}
+                  aria-label={isEditMode ? "Finish editing artifact" : "Edit artifact"}
+                  className={cn(
+                    "inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap",
+                    isEditMode
+                      ? "bg-primary/15 border-primary/35 text-primary font-semibold"
+                      : "bg-background border-border/50 text-muted-foreground hover:text-foreground"
+                  )}
+                >
+                  <Pencil className="w-3 h-3" />
+                  <span>{isEditMode ? "Done" : "Edit"}</span>
+                </button>
+              )}
+
               {onInsertDraftMention && hasContent && (
                 <button
                   type="button"
@@ -1125,15 +1479,18 @@ export const DocBuilder = ({
                   +@draft
                 </button>
               )}
+
               {isManualBlank && (
                 <button
                   type="button"
                   onClick={() => {
                     setIsManualBlank(false);
                     setSelectedArtifactId(null);
+                    setIsEditMode(false);
                     handleContentChange("");
                   }}
-                  title="Discard draft document"
+                  aria-label="Close scratchpad draft"
+                  title="Close scratchpad draft"
                   className="h-6 w-6 rounded-md inline-flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-muted transition-colors cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
@@ -1144,28 +1501,73 @@ export const DocBuilder = ({
         </div>
       )}
 
-      {/* Minimal Empty Chat Artifact State */}
+      {/* Clean Claude-style Empty Session Artifacts Notice */}
       {!showDocWorkspace ? (
-        <div className="flex-1 flex flex-col items-center justify-center p-6 text-center select-none">
-          <div className="max-w-xs space-y-3">
+        <div className="flex-1 flex flex-col items-center justify-center p-6 text-center select-none relative">
+          <div className="absolute top-2 right-2 flex items-center gap-1">
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant={showCheckpointsModal ? "secondary" : "ghost"}
+                    size="icon"
+                    className="h-7 w-7 rounded-lg text-muted-foreground hover:text-foreground"
+                    aria-label={`Checkpoints and Git (${currentGitBranch})`}
+                    onClick={() => setShowCheckpointsModal((prev) => !prev)}
+                  >
+                    <FolderGit2 className="w-3.5 h-3.5" />
+                  </Button>
+                }
+              />
+              <TooltipContent>Checkpoints & Git ({currentGitBranch})</TooltipContent>
+            </Tooltip>
+            {onTogglePanelExpanded && (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      type="button"
+                      variant={isPanelExpanded ? "secondary" : "ghost"}
+                      size="icon"
+                      className="h-7 w-7 rounded-lg text-muted-foreground hover:text-foreground"
+                      aria-label={
+                        isPanelExpanded
+                          ? "Compact Artifacts panel"
+                          : "Expand Artifacts panel"
+                      }
+                      onClick={onTogglePanelExpanded}
+                    >
+                      {isPanelExpanded ? (
+                        <Minimize2 className="w-3.5 h-3.5" />
+                      ) : (
+                        <Maximize2 className="w-3.5 h-3.5" />
+                      )}
+                    </Button>
+                  }
+                />
+                <TooltipContent>
+                  {isPanelExpanded ? "Compact Width" : "Expand Width"}
+                </TooltipContent>
+              </Tooltip>
+            )}
+          </div>
+          <div className="max-w-xs space-y-2.5">
+            <div className="w-9 h-9 rounded-xl bg-muted/60 border border-border/50 flex items-center justify-center mx-auto text-muted-foreground">
+              <FileText className="w-4 h-4" />
+            </div>
             <p className="text-xs text-muted-foreground leading-relaxed">
-              Artifacts created in this chat appear here. You can also create a document to pass via <code className="font-mono text-[11px] text-foreground">@draft</code>.
+              No artifacts in this session yet — ask the model to create an app, diagram, code module, or document and it will appear here.
             </p>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => handleStartNewDoc("markdown", false)}
-              className="h-8 px-3.5 text-xs rounded-lg gap-1.5"
-            >
-              <Plus className="w-3.5 h-3.5" /> New Document
-            </Button>
+            <p className="text-[11px] text-muted-foreground/80">
+              Use <code className="font-mono text-foreground">/draft</code> anytime to open a manual scratchpad.
+            </p>
           </div>
         </div>
       ) : (
         <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
           {/* Sub-Toolbar for Preview Styling (Markdown / LaTeX / Slides only) */}
-          {surfaceView === "preview" && docType !== "html_jsx" && (
+          {surfaceView === "preview" && !isSandboxPreviewSurface && (
             <div className="px-3 py-1.5 border-b border-border/50 bg-muted/10 shrink-0 flex items-center justify-between gap-2 overflow-x-auto scrollbar-custom">
               <div className="flex items-center gap-1.5 shrink-0">
                 <Palette className="w-3.5 h-3.5 text-muted-foreground/70" />
@@ -1227,7 +1629,7 @@ export const DocBuilder = ({
             </div>
           )}
 
-          {/* CANVAS PREVIEW SURFACE */}
+          {/* PREVIEW SURFACE */}
           {surfaceView === "preview" && (
             <div className="flex-1 overflow-y-auto scrollbar-custom p-3 flex flex-col items-center bg-muted/15 dark:bg-zinc-950/30">
               {docType === "slides" ? (
@@ -1311,6 +1713,7 @@ export const DocBuilder = ({
                     </div>
                   </div>
                   <Button
+                    type="button"
                     variant="outline"
                     size="sm"
                     className="h-8 rounded-xl font-medium text-[11px] border-primary/25 text-primary"
@@ -1319,13 +1722,15 @@ export const DocBuilder = ({
                     <Play className="w-3.5 h-3.5 mr-1.5" /> Present Fullscreen
                   </Button>
                 </div>
-              ) : docType === "html_jsx" ? (
-                <div className="w-full h-full min-h-[260px] flex flex-col bg-white dark:bg-zinc-950 border border-border/60 rounded-xl overflow-hidden shadow-xs">
-                  <iframe
-                    srcDoc={sandboxSrcDoc}
-                    sandbox="allow-scripts"
-                    title="artifact-canvas-frame"
-                    className="flex-1 w-full border-none bg-transparent"
+              ) : isSandboxPreviewSurface ? (
+                <div className="w-full h-full flex-1 flex flex-col min-h-[280px]">
+                  <ArtifactPreviewSurface
+                    code={docContent}
+                    language={effectiveLanguage}
+                    mode="preview"
+                    isEditable={isEditMode}
+                    onChangeCode={handleContentChange}
+                    title={displayedArtifact?.title || "Artifact Preview"}
                   />
                 </div>
               ) : (
@@ -1354,14 +1759,17 @@ export const DocBuilder = ({
                   ) : parsedElements.length === 0 && docContent.trim().length === 0 ? (
                     <div className="py-10 text-center space-y-2.5">
                       <p className="text-xs text-muted-foreground">
-                        Document is empty. Switch to Code to start writing.
+                        Document is empty. Click Edit or switch to Code to write.
                       </p>
                       <Button
                         type="button"
                         variant="outline"
                         size="sm"
                         className="h-7 text-[11px] px-3 rounded-lg cursor-pointer"
-                        onClick={() => setSurfaceView("source")}
+                        onClick={() => {
+                          setIsEditMode(true);
+                          setSurfaceView("source");
+                        }}
                       >
                         Edit Code
                       </Button>
@@ -1371,6 +1779,7 @@ export const DocBuilder = ({
                       <DocBuilderInteractiveBlock
                         key={el.id}
                         el={el}
+                        isEditMode={isEditMode}
                         isEditing={editingElementId === el.id}
                         editingText={editingElementId === el.id ? editingText : ""}
                         docType={docType}
@@ -1386,33 +1795,51 @@ export const DocBuilder = ({
             </div>
           )}
 
-          {/* RAW SOURCE EDITOR VIEW */}
+          {/* TERMINAL EXECUTION SURFACE (Node/Shell Artifacts) */}
+          {surfaceView === "terminal" && isNodeTerminalSupported && (
+            <div className="flex-1 flex flex-col min-h-0 p-3 overflow-hidden">
+              <ArtifactPreviewSurface
+                code={docContent}
+                language={effectiveLanguage}
+                mode="terminal"
+                title={displayedArtifact?.title || "Terminal Sandbox"}
+              />
+            </div>
+          )}
+
+          {/* CODE SOURCE VIEW (Read-only by default; unlocks editor when Edit is toggled) */}
           {surfaceView === "source" && (
             <div className="flex-1 flex flex-col min-h-0 p-3 space-y-2.5 overflow-hidden">
               <div className="flex items-center justify-between gap-2 shrink-0 flex-wrap">
-                <div className="flex items-center gap-1">
-                  {(["markdown", "latex", "html_jsx", "slides"] as DocType[]).map((t) => (
-                    <button
-                      key={t}
-                      type="button"
-                      onClick={() => setDocType(t)}
-                      className={cn(
-                        "px-2 py-0.5 text-[11px] font-medium rounded-md border transition-colors cursor-pointer",
-                        docType === t
-                          ? "bg-primary/10 text-primary border-primary/25 font-semibold"
-                          : "bg-background text-muted-foreground border-border/50 hover:text-foreground"
-                      )}
-                    >
-                      {ARTIFACT_TYPE_META[t].label}
-                    </button>
-                  ))}
-                </div>
+                {isEditMode ? (
+                  <div className="flex items-center gap-1">
+                    {(["markdown", "latex", "html_jsx", "slides"] as DocType[]).map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        onClick={() => setDocType(t)}
+                        className={cn(
+                          "px-2 py-0.5 text-[11px] font-medium rounded-md border transition-colors cursor-pointer",
+                          docType === t
+                            ? "bg-primary/10 text-primary border-primary/25 font-semibold"
+                            : "bg-background text-muted-foreground border-border/50 hover:text-foreground"
+                        )}
+                      >
+                        {ARTIFACT_TYPE_META[t].label}
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <span className="text-[11px] font-medium text-muted-foreground">
+                    {getArtifactTypeDisplayLabel(docType, effectiveLanguage)} · Read-only
+                  </span>
+                )}
                 <span className="font-mono text-muted-foreground text-[11px] tabular-nums">
                   {docContent.length.toLocaleString()} chars · ~{Math.ceil(docContent.length / 4).toLocaleString()} tokens
                 </span>
               </div>
 
-              {docType === "latex" && (
+              {isEditMode && docType === "latex" && (
                 <div className="flex flex-wrap gap-1 shrink-0">
                   {["amsmath", "amssymb", "geometry", "hyperref", "graphicx", "listings"].map((pkg) => {
                     const active = enabledPackages.includes(pkg);
@@ -1439,54 +1866,66 @@ export const DocBuilder = ({
                 </div>
               )}
 
-              <textarea
-                id="markup-textarea"
-                value={docContent}
-                onChange={(e) => handleContentChange(e.target.value)}
-                className="flex-1 w-full p-3 text-xs font-mono bg-muted/20 border border-border/50 focus-visible:border-primary/50 focus-visible:ring-0 rounded-xl resize-none focus:outline-none leading-relaxed scrollbar-custom"
-                placeholder="Write Markdown, LaTeX, HTML, or notes to reference via @draft..."
-              />
+              {isEditMode ? (
+                <>
+                  <textarea
+                    id="markup-textarea"
+                    aria-label="Edit artifact source code"
+                    value={docContent}
+                    onChange={(e) => handleContentChange(e.target.value)}
+                    spellCheck={false}
+                    className="flex-1 w-full p-3 text-xs font-mono bg-muted/20 border border-border/50 focus-visible:border-primary/50 focus-visible:ring-0 rounded-xl resize-none focus:outline-none leading-relaxed scrollbar-custom"
+                    placeholder="Write Markdown, LaTeX, HTML, or code to reference via @draft..."
+                  />
 
-              <div className="flex items-center justify-between gap-2 shrink-0">
-                <div className="flex items-center gap-1 overflow-x-auto scrollbar-custom">
-                  {docType === "markdown" && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => insertSnippet("\n## Section Heading\n")}
-                        className="px-2 py-0.5 bg-background border border-border/50 text-muted-foreground hover:text-foreground text-[11px] rounded-md cursor-pointer"
-                      >
-                        + Heading
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => insertSnippet("\n| Col A | Col B |\n| :--- | :--- |\n| Val 1 | Val 2 |\n")}
-                        className="px-2 py-0.5 bg-background border border-border/50 text-muted-foreground hover:text-foreground text-[11px] rounded-md cursor-pointer"
-                      >
-                        + Table
-                      </button>
-                    </>
-                  )}
-                  {docType === "slides" && (
-                    <button
+                  <div className="flex items-center justify-between gap-2 shrink-0">
+                    <div className="flex items-center gap-1 overflow-x-auto scrollbar-custom">
+                      {docType === "markdown" && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => insertSnippet("\n## Section Heading\n")}
+                            className="px-2 py-0.5 bg-background border border-border/50 text-muted-foreground hover:text-foreground text-[11px] rounded-md cursor-pointer"
+                          >
+                            + Heading
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => insertSnippet("\n| Col A | Col B |\n| :--- | :--- |\n| Val 1 | Val 2 |\n")}
+                            className="px-2 py-0.5 bg-background border border-border/50 text-muted-foreground hover:text-foreground text-[11px] rounded-md cursor-pointer"
+                          >
+                            + Table
+                          </button>
+                        </>
+                      )}
+                      {docType === "slides" && (
+                        <button
+                          type="button"
+                          onClick={() => insertSnippet("\n---\n## New Slide\n- Point\n")}
+                          className="px-2 py-0.5 bg-background border border-border/50 text-emerald-600 dark:text-emerald-400 text-[11px] rounded-md font-medium cursor-pointer"
+                        >
+                          + Slide Divider
+                        </button>
+                      )}
+                    </div>
+                    <Button
                       type="button"
-                      onClick={() => insertSnippet("\n---\n## New Slide\n- Point\n")}
-                      className="px-2 py-0.5 bg-background border border-border/50 text-emerald-600 dark:text-emerald-400 text-[11px] rounded-md font-medium cursor-pointer"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => handleSaveCheckpoint()}
+                      className="h-6 text-[11px] gap-1"
                     >
-                      + Slide Divider
-                    </button>
-                  )}
+                      <GitBranch className="w-3 h-3 text-emerald-500" /> Save Snapshot
+                    </Button>
+                  </div>
+                </>
+              ) : (
+                <div className="flex-1 overflow-auto rounded-xl border border-border/50 bg-zinc-950 text-zinc-100 p-3.5 scrollbar-custom select-text">
+                  <pre className="text-xs font-mono leading-relaxed whitespace-pre-wrap break-words m-0">
+                    <code>{docContent}</code>
+                  </pre>
                 </div>
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  onClick={() => handleSaveCheckpoint()}
-                  className="h-6 text-[11px] gap-1"
-                >
-                  <GitBranch className="w-3 h-3 text-emerald-500" /> Save Snapshot
-                </Button>
-              </div>
+              )}
             </div>
           )}
 
@@ -1541,7 +1980,7 @@ export const DocBuilder = ({
             </div>
           )}
 
-          {/* SECTION ANNOTATIONS VIEW */}
+          {/* COMMENTS & REVIEW NOTES VIEW */}
           {surfaceView === "annotate" && (
             <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
               <div className="flex-1 overflow-y-auto scrollbar-custom p-3 space-y-2">
@@ -1586,7 +2025,7 @@ export const DocBuilder = ({
                 })}
               </div>
 
-              <div className="p-3 bg-muted/15 shrink-0 border-t border-border/50">
+              <div className="p-3 bg-muted/15 shrink-0 border-t border-border/50 space-y-2.5">
                 {selectedElement ? (
                   <div className="space-y-2">
                     <div className="flex items-center justify-between text-[11px]">
@@ -1597,7 +2036,7 @@ export const DocBuilder = ({
                         {selectedElement.type}
                       </span>
                     </div>
-                    <div className="max-h-[90px] overflow-y-auto scrollbar-custom space-y-1.5">
+                    <div className="max-h-[84px] overflow-y-auto scrollbar-custom space-y-1.5">
                       {(comments[selectedElement.id] || []).map((cmt, idx) => (
                         <div
                           key={idx}
@@ -1608,8 +2047,8 @@ export const DocBuilder = ({
                             type="button"
                             onClick={() => handleDeleteComment(selectedElement.id, idx)}
                             className="opacity-0 group-hover/cmt:opacity-100 text-muted-foreground hover:text-destructive p-0.5 cursor-pointer"
-                            title="Delete Note"
-                            aria-label="Delete review note"
+                            title="Delete comment"
+                            aria-label="Delete review comment"
                           >
                             <Trash2 className="w-3 h-3" />
                           </button>
@@ -1624,14 +2063,14 @@ export const DocBuilder = ({
                         onKeyDown={(e) => {
                           if (e.key === "Enter") handleAddComment();
                         }}
-                        placeholder="Add review note..."
-                        aria-label="Add review note"
+                        placeholder="Add section comment..."
+                        aria-label="Add section review comment"
                         className="flex-1 h-7 px-2.5 bg-background border border-border/50 focus-visible:ring-0 focus-visible:border-primary/50 rounded-lg text-[11px] focus:outline-none text-foreground"
                       />
                       <Button
                         type="button"
                         size="icon"
-                        aria-label="Submit review note"
+                        aria-label="Submit section comment"
                         className="h-7 w-7 rounded-lg shrink-0"
                         onClick={handleAddComment}
                       >
@@ -1640,10 +2079,35 @@ export const DocBuilder = ({
                     </div>
                   </div>
                 ) : (
-                  <p className="text-[11px] text-muted-foreground text-center py-1">
-                    Select any block above to attach review notes.
+                  <p className="text-[11px] text-muted-foreground text-center">
+                    Click any block above to attach section comments, or write an overall note below.
                   </p>
                 )}
+
+                <div className="space-y-1.5 pt-1 border-t border-border/35">
+                  <input
+                    type="text"
+                    value={generalCommentText}
+                    onChange={(e) => setGeneralCommentText(e.target.value)}
+                    placeholder="Overall feedback for this artifact (optional)..."
+                    aria-label="Overall artifact feedback"
+                    className="w-full h-7 px-2.5 bg-background border border-border/50 focus-visible:ring-0 focus-visible:border-primary/50 rounded-lg text-[11px] focus:outline-none text-foreground"
+                  />
+                  {onSendCommentsToChat && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={
+                        totalBlockCommentsCount === 0 && generalCommentText.trim().length === 0
+                      }
+                      onClick={handleSendComments}
+                      className="w-full h-7 text-[11px] font-medium gap-1.5 rounded-lg"
+                    >
+                      <Send className="w-3 h-3" />
+                      Send Comments to Chat
+                    </Button>
+                  )}
+                </div>
               </div>
             </div>
           )}
@@ -1670,6 +2134,7 @@ export const DocBuilder = ({
               type="button"
               onClick={() => setIsFullscreenPresentation(false)}
               className="p-2 hover:bg-muted/80 rounded-xl transition-colors cursor-pointer"
+              aria-label="Exit Presentation"
               title="Exit Presentation"
             >
               <X className="w-5 h-5" />

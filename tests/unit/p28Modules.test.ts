@@ -79,14 +79,14 @@ describe("P28 Audit: Backend Proxy Resilience, MCP Naming, Hoisted Memoization &
     expect(docModuleHeader).toContain("renderDocMathHtml");
     expect(docBody).not.toContain("const DocBuilderEquation =");
     expect(docBody).not.toContain("const RenderInteractiveBlock =");
-    expect(docSrc).toContain('aria-label="Create new document"');
+    expect(docSrc).toContain('aria-label="Copy artifact content"');
+    expect(docSrc).toContain("No artifacts in this session yet");
 
     const artifactSrc = fs.readFileSync(
       path.join(root, "src/components/ArtifactRenderer.tsx"),
       "utf8"
     );
-    expect(artifactSrc).toContain("export const ArtifactRenderer = memo(");
-    expect(artifactSrc).toContain('aria-label="Close artifact panel"');
+    expect(artifactSrc).toContain("export const ArtifactPreviewSurface = memo(");
 
     const errorBoundarySrc = fs.readFileSync(
       path.join(root, "src/components/ErrorBoundary.tsx"),

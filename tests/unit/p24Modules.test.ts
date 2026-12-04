@@ -277,7 +277,8 @@ describe("P24 Modules: 64 Greetings, Canvas Diff, SymPy Math, Stdio MCP & WebGPU
     expect(persistenceSrc).toContain('setDraftContent("")');
     expect(docSrc).toContain("showDocWorkspace");
     expect(docSrc).not.toContain('currentSessionId || "default-doc"');
-    expect(docSrc).toContain("New Document");
+    expect(docSrc).toContain("No artifacts in this session yet");
+    expect(docSrc).toContain("Open Scratchpad (/draft)");
   });
 
   it("hides Out tokens before model replies, fixes slash 1D navigation/Escape, removes screenshot/project mocks, and avoids leading @mention spaces", () => {

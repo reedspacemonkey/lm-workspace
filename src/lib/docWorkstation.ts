@@ -25,6 +25,7 @@ export interface DocElement {
 
 export interface ChatArtifact {
   id: string;
+  identifier?: string;
   title: string;
   docType: DocType;
   language: string;
@@ -33,6 +34,16 @@ export interface ChatArtifact {
   sourceMessageId?: string;
   sourceRole: "model" | "user" | "draft";
   timestamp?: number;
+  isStreaming?: boolean;
+}
+
+export interface SessionArtifactGroup {
+  key: string;
+  title: string;
+  docType: DocType;
+  language: string;
+  latest: ChatArtifact;
+  versions: ChatArtifact[];
 }
 
 const CODE_ARTIFACT_LANGS = new Set([
@@ -40,12 +51,14 @@ const CODE_ARTIFACT_LANGS = new Set([
   "htm",
   "jsx",
   "tsx",
+  "react",
   "svg",
   "latex",
   "tex",
   "markdown",
   "md",
   "slides",
+  "graph",
   "python",
   "py",
   "typescript",
@@ -58,13 +71,126 @@ const CODE_ARTIFACT_LANGS = new Set([
   "mermaid",
   "bash",
   "sh",
+  "zsh",
+  "shell",
+  "node",
   "yaml",
   "yml",
 ]);
 
-function mapLanguageToDocType(lang: string, content: string): DocType {
-  const l = lang.toLowerCase();
-  if (l === "html" || l === "htm" || l === "jsx" || l === "tsx" || l === "svg") {
+const CODE_MODULE_LANGS = new Set([
+  "python",
+  "py",
+  "typescript",
+  "ts",
+  "javascript",
+  "js",
+  "css",
+  "json",
+  "sql",
+  "bash",
+  "sh",
+  "zsh",
+  "shell",
+  "node",
+  "yaml",
+  "yml",
+  "toml",
+  "xml",
+  "rust",
+  "rs",
+  "go",
+  "java",
+  "c",
+  "cpp",
+  "cs",
+  "rb",
+  "php",
+  "swift",
+  "kt",
+]);
+
+export function normalizeArtifactLanguage(rawType?: string): string {
+  const lower = (rawType || "").trim().toLowerCase();
+  if (!lower) return "markdown";
+  if (lower === "application/vnd.ant.react") return "react";
+  if (lower === "application/vnd.ant.mermaid") return "mermaid";
+  if (lower === "application/vnd.ant.code") return "text";
+  if (lower === "text/html") return "html";
+  if (lower === "image/svg+xml") return "svg";
+  return lower;
+}
+
+export function isCodeModuleLanguage(language?: string): boolean {
+  const l = normalizeArtifactLanguage(language);
+  return CODE_MODULE_LANGS.has(l);
+}
+
+export function getDefaultArtifactSurfaceView(
+  artifact?: Pick<ChatArtifact, "docType" | "language"> | null
+): "preview" | "source" {
+  if (!artifact) return "preview";
+  if (isCodeModuleLanguage(artifact.language)) {
+    return "source";
+  }
+  return "preview";
+}
+
+export function getArtifactTypeDisplayLabel(
+  docType: DocType,
+  language?: string
+): string {
+  const l = normalizeArtifactLanguage(language);
+  if (l === "graph") return "Math Graph";
+  if (l === "mermaid") return "Mermaid Diagram";
+  if (l === "svg") return "SVG Graphic";
+  if (l === "react" || l === "jsx" || l === "tsx") return "React App";
+  if (l === "html" || l === "htm") return "HTML App";
+  if (l === "latex" || l === "tex") return "LaTeX";
+  if (l === "slides") return "Slides";
+  if (l === "python" || l === "py") return "Python";
+  if (l === "typescript" || l === "ts") return "TypeScript";
+  if (l === "javascript" || l === "js") return "JavaScript";
+  if (l === "json") return "JSON";
+  if (l === "sql") return "SQL";
+  if (l === "css") return "CSS";
+  if (l === "bash" || l === "sh" || l === "zsh" || l === "shell" || l === "node") {
+    return "Shell / Node";
+  }
+  if (docType === "latex") return "LaTeX";
+  if (docType === "slides") return "Slides";
+  if (docType === "html_jsx") return "Interactive App";
+  return "Document";
+}
+
+export function parseArtifactTagAttributes(attrs: string): {
+  identifier?: string;
+  title?: string;
+  language: string;
+} {
+  const idAttr = attrs.match(/\b(?:id|identifier)=["']([^"']+)["']/i)?.[1]?.trim();
+  const titleAttr = attrs.match(/\btitle=["']([^"']+)["']/i)?.[1]?.trim();
+  const rawTypeAttr =
+    attrs.match(/\b(?:type|lang|language)=["']([^"']+)["']/i)?.[1]?.trim() || "markdown";
+  return {
+    identifier: idAttr || undefined,
+    title: titleAttr || undefined,
+    language: normalizeArtifactLanguage(rawTypeAttr),
+  };
+}
+
+export function mapArtifactLanguageToDocType(lang: string, content: string): DocType {
+  const l = normalizeArtifactLanguage(lang);
+  if (
+    l === "html" ||
+    l === "htm" ||
+    l === "jsx" ||
+    l === "tsx" ||
+    l === "react" ||
+    l === "svg" ||
+    l === "mermaid" ||
+    l === "graph"
+  ) {
     return "html_jsx";
   }
   if (l === "latex" || l === "tex") {
@@ -73,13 +199,23 @@ function mapLanguageToDocType(lang: string, content: string): DocType {
   if (l === "slides") {
     return "slides";
   }
-  if (l === "markdown" || l === "md") {
+  if (l === "markdown" || l === "md" || l === "document" || l === "doc") {
     return detectDocTypeFromContent(content);
   }
   return "markdown";
 }
 
-function inferArtifactTitle(content: string, lang: string, fallbackIndex: number): string {
+export function inferArtifactTitle(content: string, lang: string, fallbackIndex: number): string {
+  const l = normalizeArtifactLanguage(lang);
+  if (l === "graph") {
+    try {
+      const parsed = JSON.parse(content);
+      if (parsed && typeof parsed.title === "string" && parsed.title.trim()) {
+        return parsed.title.trim().slice(0, 60);
+      }
+    } catch {}
+    return `Interactive Graph #${fallbackIndex}`;
+  }
   const headingMatch = content.match(/^#{1,3}\s+([^\n]+)/m);
   if (headingMatch?.[1]) {
     return headingMatch[1].replace(/[*_`]/g, "").trim().slice(0, 60);
@@ -96,9 +232,11 @@ function inferArtifactTitle(content: string, lang: string, fallbackIndex: number
   if (firstCommentMatch?.[1]) {
     return firstCommentMatch[1].trim().slice(0, 60);
   }
-  const l = lang.toLowerCase();
-  if (l === "html" || l === "htm" || l === "jsx" || l === "tsx") return `Interactive UI Canvas #${fallbackIndex}`;
+  if (l === "html" || l === "htm" || l === "jsx" || l === "tsx" || l === "react") {
+    return `Interactive UI Canvas #${fallbackIndex}`;
+  }
   if (l === "svg") return `Vector Diagram #${fallbackIndex}`;
+  if (l === "mermaid") return `Mermaid Diagram #${fallbackIndex}`;
   if (l === "latex" || l === "tex") return `LaTeX Manuscript #${fallbackIndex}`;
   if (l === "python" || l === "py") return `Python Script #${fallbackIndex}`;
   if (l === "slides") return `Presentation Deck #${fallbackIndex}`;
@@ -121,10 +259,10 @@ export function extractChatArtifacts(
   const artifacts: ChatArtifact[] = [];
   const versionMap = new Map<string, number>();
 
-  const nextVersionFor = (title: string): number => {
-    const key = title.trim().toLowerCase();
-    const v = (versionMap.get(key) || 0) + 1;
-    versionMap.set(key, v);
+  const nextVersionFor = (key: string): number => {
+    const normalizedKey = key.trim().toLowerCase();
+    const v = (versionMap.get(normalizedKey) || 0) + 1;
+    versionMap.set(normalizedKey, v);
     return v;
   };
 
@@ -136,45 +274,80 @@ export function extractChatArtifacts(
     if (!text) continue;
     const role = msg.role === "user" ? "user" : "model";
 
-    // 1. Explicit <artifact ...>...</artifact> or <canvas ...>...</canvas> blocks
-    const tagRegex = /<(?:artifact|canvas)\b([^>]*)>([\s\S]*?)<\/(?:artifact|canvas)>/gi;
+    // 1. Explicit <artifact ...>...</artifact> or <canvas ...>...</canvas> blocks (plus unclosed streaming tail)
+    const closedTagRegex = /<(artifact|canvas)\b([^>]*)>([\s\S]*?)<\/\1>/gi;
     let foundExplicit = false;
+    let lastClosedEnd = 0;
     let tagMatch: RegExpExecArray | null;
-    while ((tagMatch = tagRegex.exec(text)) !== null) {
+    while ((tagMatch = closedTagRegex.exec(text)) !== null) {
       foundExplicit = true;
-      const attrs = tagMatch[1] || "";
-      const body = (tagMatch[2] || "").trim();
+      lastClosedEnd = tagMatch.index + tagMatch[0].length;
+      const attrs = tagMatch[2] || "";
+      const body = (tagMatch[3] || "").trim();
       if (!body) continue;
-      const titleAttr = attrs.match(/title=["']([^"']+)["']/i)?.[1];
-      const typeAttr = attrs.match(/(?:type|lang|language)=["']([^"']+)["']/i)?.[1] || "markdown";
-      const docType = mapLanguageToDocType(typeAttr, body);
-      const title = titleAttr || inferArtifactTitle(body, typeAttr, artifactCounter++);
+      const parsedAttrs = parseArtifactTagAttributes(attrs);
+      const docType = mapArtifactLanguageToDocType(parsedAttrs.language, body);
+      const title =
+        parsedAttrs.title || inferArtifactTitle(body, parsedAttrs.language, artifactCounter++);
+      const logicalKey = (parsedAttrs.identifier || title).trim().toLowerCase();
       artifacts.push({
         id: `art-${msg.id || mIdx}-${artifacts.length}`,
+        identifier: parsedAttrs.identifier || title.trim().toLowerCase(),
         title,
         docType,
-        language: typeAttr.toLowerCase(),
+        language: parsedAttrs.language,
         content: body,
-        version: nextVersionFor(title),
+        version: nextVersionFor(logicalKey),
         sourceMessageId: msg.id,
         sourceRole: role,
         timestamp: msg.timestamp,
+        isStreaming: false,
+      });
+    }
+
+    // 1b. Handle in-progress unclosed <artifact ...> / <canvas ...> tag at message tail during streaming
+    const trailingTail = text.slice(lastClosedEnd);
+    const unclosedMatch = trailingTail.match(/<(artifact|canvas)\b([^>]*)>([\s\S]*)$/i);
+    if (unclosedMatch) {
+      foundExplicit = true;
+      const attrs = unclosedMatch[2] || "";
+      const body = (unclosedMatch[3] || "").trim();
+      const parsedAttrs = parseArtifactTagAttributes(attrs);
+      const docType = mapArtifactLanguageToDocType(parsedAttrs.language, body);
+      const title =
+        parsedAttrs.title || inferArtifactTitle(body, parsedAttrs.language, artifactCounter++);
+      const logicalKey = (parsedAttrs.identifier || title).trim().toLowerCase();
+      artifacts.push({
+        id: `art-${msg.id || mIdx}-${artifacts.length}`,
+        identifier: parsedAttrs.identifier || title.trim().toLowerCase(),
+        title,
+        docType,
+        language: parsedAttrs.language,
+        content: body,
+        version: nextVersionFor(logicalKey),
+        sourceMessageId: msg.id,
+        sourceRole: role,
+        timestamp: msg.timestamp,
+        isStreaming: true,
       });
     }
 
     if (role !== "model") continue;
 
     // 2. Substantial fenced code / document blocks from assistant replies
-    const strippedForCode = foundExplicit
-      ? text.replace(/<(?:artifact|canvas)\b[^>]*>[\s\S]*?<\/(?:artifact|canvas)>/gi, "")
+    let strippedForCode = foundExplicit
+      ? text.replace(/<(artifact|canvas)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
       : text;
+    if (unclosedMatch) {
+      strippedForCode = strippedForCode.replace(/<(artifact|canvas)\b[^>]*>[\s\S]*$/i, "");
+    }
 
     const fenceRegex = /```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g;
     let fenceMatch: RegExpExecArray | null;
     const extractedCodeRanges: string[] = [];
 
     while ((fenceMatch = fenceRegex.exec(strippedForCode)) !== null) {
-      const lang = (fenceMatch[1] || "markdown").trim().toLowerCase();
+      const lang = normalizeArtifactLanguage(fenceMatch[1] || "markdown");
       const body = (fenceMatch[2] || "").trim();
       if (!body) continue;
 
@@ -183,7 +356,10 @@ export function extractChatArtifacts(
         lang === "htm" ||
         lang === "jsx" ||
         lang === "tsx" ||
+        lang === "react" ||
         lang === "svg" ||
+        lang === "mermaid" ||
+        lang === "graph" ||
         lang === "latex" ||
         lang === "tex" ||
         lang === "markdown" ||
@@ -199,15 +375,16 @@ export function extractChatArtifacts(
       }
 
       extractedCodeRanges.push(fenceMatch[0]);
-      const docType = mapLanguageToDocType(lang, body);
+      const docType = mapArtifactLanguageToDocType(lang, body);
       const title = inferArtifactTitle(body, lang, artifactCounter++);
       const normalizedContent =
-        !isVisualOrDoc && docType === "markdown"
+        !isVisualOrDoc && docType === "markdown" && !isCodeModuleLanguage(lang)
           ? `# ${title}\n\n\`\`\`${lang}\n${body}\n\`\`\``
           : body;
 
       artifacts.push({
         id: `art-${msg.id || mIdx}-code-${artifacts.length}`,
+        identifier: title.trim().toLowerCase(),
         title,
         docType,
         language: lang || "text",
@@ -236,6 +413,7 @@ export function extractChatArtifacts(
       const title = inferArtifactTitle(remainingProse, docType, artifactCounter++);
       artifacts.push({
         id: `art-${msg.id || mIdx}-doc-${artifacts.length}`,
+        identifier: title.trim().toLowerCase(),
         title,
         docType,
         language: docType,
@@ -259,6 +437,7 @@ export function extractChatArtifacts(
     const title = inferArtifactTitle(trimmedDraft, docType, artifactCounter);
     artifacts.push({
       id: "art-active-draft",
+      identifier: "active-workspace-draft",
       title,
       docType,
       language: docType,
@@ -270,6 +449,80 @@ export function extractChatArtifacts(
   }
 
   return artifacts;
+}
+
+export function groupSessionArtifacts(
+  artifacts: ReadonlyArray<ChatArtifact>
+): SessionArtifactGroup[] {
+  const groups = new Map<string, SessionArtifactGroup>();
+  for (const art of artifacts) {
+    const key = (art.identifier || art.title || art.id).trim().toLowerCase();
+    const existing = groups.get(key);
+    if (existing) {
+      existing.versions.push(art);
+      existing.latest = art;
+      existing.title = art.title;
+      existing.docType = art.docType;
+      existing.language = art.language;
+    } else {
+      groups.set(key, {
+        key,
+        title: art.title,
+        docType: art.docType,
+        language: art.language,
+        latest: art,
+        versions: [art],
+      });
+    }
+  }
+  return Array.from(groups.values());
+}
+
+export function stripArtifactTagsForPreview(raw: string): string {
+  if (!raw) return "";
+  let out = raw.replace(
+    /<(artifact|canvas)\b([^>]*)>[\s\S]*?(?:<\/\1>|$)/gi,
+    (_full, _tag, attrs: string) => {
+      const parsed = parseArtifactTagAttributes(attrs || "");
+      return parsed.title ? `[Artifact: ${parsed.title}]` : "[Artifact]";
+    }
+  );
+  out = out.replace(/<(?:artifact|canvas)\b[^>]*$/i, "[Artifact]");
+  return out.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+export function buildArtifactCommentsPrompt(params: {
+  title: string;
+  version?: number;
+  language?: string;
+  identifier?: string;
+  parsedElements: ReadonlyArray<DocElement>;
+  comments: Record<string, string[]>;
+  generalComment?: string;
+}): string {
+  const versionSuffix = params.version ? ` (v${params.version})` : "";
+  const idHint = params.identifier ? ` (id="${params.identifier}")` : "";
+  const header = `Please revise the artifact **"${params.title}"**${versionSuffix}${idHint} based on these review comments:`;
+
+  const sections: string[] = [];
+  for (const el of params.parsedElements) {
+    const elComments = params.comments[el.id];
+    if (!elComments || elComments.length === 0) continue;
+    const excerpt = (el.displayText || el.raw).replace(/\s+/g, " ").trim().slice(0, 120);
+    const notes = elComments.map((c) => `  - ${c}`).join("\n");
+    sections.push(`- Regarding \`${excerpt}\`:\n${notes}`);
+  }
+
+  const trimmedGeneral = (params.generalComment || "").trim();
+  if (trimmedGeneral) {
+    sections.push(`- Overall feedback:\n  - ${trimmedGeneral}`);
+  }
+
+  if (sections.length === 0) {
+    return `${header}\n\nProvide the complete updated \`<artifact>\` block.`;
+  }
+
+  return `${header}\n\n${sections.join("\n")}\n\nKeep the same artifact \`id\` and emit the complete updated \`<artifact>\` block.`;
 }
 
 export const DOC_WORKSTATION_TEMPLATES: Record<DocType, string> = {
@@ -1045,17 +1298,24 @@ export function computeArtifactDiffPair(
   const modifiedContent = currentContent !== undefined ? currentContent : active?.content || "";
 
   if (active && activeIdx > 0) {
+    const normalizedId = active.identifier?.trim().toLowerCase();
     const normalizedTitle = active.title.trim().toLowerCase();
     for (let i = activeIdx - 1; i >= 0; i--) {
-      if (artifacts[i].title.trim().toLowerCase() === normalizedTitle) {
+      const candidate = artifacts[i];
+      const matchesById =
+        Boolean(normalizedId) &&
+        candidate.identifier?.trim().toLowerCase() === normalizedId;
+      const matchesByTitle =
+        candidate.title.trim().toLowerCase() === normalizedTitle;
+      if (matchesById || matchesByTitle) {
         return {
-          title: `${active.title} (v${artifacts[i].version} → v${active.version})`,
-          beforeLabel: `v${artifacts[i].version} · ${artifacts[i].title}`,
+          title: `${active.title} (v${candidate.version} → v${active.version})`,
+          beforeLabel: `v${candidate.version} · ${candidate.title}`,
           afterLabel:
             currentContent !== undefined && currentContent !== active.content
               ? `v${active.version} (Edited)`
               : `v${active.version} · ${active.title}`,
-          originalContent: artifacts[i].content,
+          originalContent: candidate.content,
           modifiedContent,
           hasPreviousVersion: true,
         };

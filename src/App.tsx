@@ -29,7 +29,7 @@ import { cn } from "@/lib/utils";
 import * as db from "./lib/db";
 import { vectorIndex } from "./lib/vectorRAG";
 import { setPeerName } from "./lib/collabSync";
-import type { Artifact } from "./components/ArtifactRenderer";
+import type { RequestedArtifactTarget } from "./components/DocBuilder";
 import { MessageBubble } from "./components/MessageBubble";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { WorkspaceHeader } from "./components/WorkspaceHeader";
@@ -66,9 +66,6 @@ const preloadRightControlPanel = () => import("./components/RightControlPanel");
 // Lazy-loaded inline workspace panels
 const RightControlPanel = lazy(() =>
   preloadRightControlPanel().then((m) => ({ default: m.RightControlPanel }))
-);
-const ArtifactRenderer = lazy(() =>
-  import("./components/ArtifactRenderer").then((m) => ({ default: m.ArtifactRenderer }))
 );
 const BenchmarkLabView = lazy(() =>
   import("./components/BenchmarkLabView").then((m) => ({ default: m.BenchmarkLabView }))
@@ -294,7 +291,7 @@ export default function App() {
   const [regenSelectedStyle, setRegenSelectedStyle] = useState<"truncate" | "branch">("truncate");
   const [selectedTraceMessage, setSelectedTraceMessage] = useState<Message | null>(null);
   const [selectedTraceTurn, setSelectedTraceTurn] = useState<number | null>(null);
-  const [currentArtifact, setCurrentArtifact] = useState<Artifact | null>(null);
+  const [requestedArtifact, setRequestedArtifact] = useState<RequestedArtifactTarget | null>(null);
   const [compareSessionTarget, setCompareSessionTarget] = useState<db.ChatSession | null>(null);
   const [expandedBenchmark, setExpandedBenchmark] = useState<{ title: string; output: string } | null>(null);
   const [diffReviewState, setDiffReviewState] = useState<{
@@ -487,6 +484,7 @@ export default function App() {
     setExplicitLabUnlocked(false);
     setHasWorkspaceFiles(false);
     setHasActiveServerUrl(false);
+    setRequestedArtifact(null);
     setRightSidebarTab("session");
   }, []);
 
@@ -541,7 +539,14 @@ export default function App() {
     titleInput,
     setTitleInput,
     setIsEditingTitle,
-    setCurrentArtifact,
+    onOpenArtifactInDrawer: (target) =>
+      setRequestedArtifact({
+        code: target.code,
+        language: target.language,
+        title: target.title,
+        identifier: target.identifier,
+        nonce: Date.now() + Math.random(),
+      }),
     setDiffReviewState,
     setOpenCommand,
     setIsSemanticMapOpen,
@@ -906,12 +911,28 @@ export default function App() {
   );
 
   const handleOpenArtifact = useCallback(
-    (code: string, language: string) => {
-      unlockArtifacts();
-      setCurrentArtifact({ code, language });
+    (code: string, language: string, meta?: { title?: string; identifier?: string }) => {
+      shell.openRightPanel("doc");
+      setRequestedArtifact({
+        code,
+        language,
+        title: meta?.title,
+        identifier: meta?.identifier,
+        nonce: Date.now() + Math.random(),
+      });
     },
-    [unlockArtifacts]
+    [shell.openRightPanel]
   );
+
+  const handleSendArtifactCommentsToChat = useCallback((prompt: string) => {
+    setInput(prompt);
+    toast.success("Artifact review comments loaded into chat composer");
+    if (composerFocusTimerRef.current) clearTimeout(composerFocusTimerRef.current);
+    composerFocusTimerRef.current = setTimeout(() => {
+      composerFocusTimerRef.current = null;
+      textareaRef.current?.focus();
+    }, 50);
+  }, []);
 
   const handleInsertRawText = useCallback((text: string) => {
     setInput((prev) => (prev ? prev + "\n" + text : text));
@@ -1490,26 +1511,6 @@ export default function App() {
                 )}
                 </div>
               )}
-
-              {currentArtifact && (
-                <motion.div
-                  initial={{ width: "0%" }}
-                  animate={{ width: "50%" }}
-                  transition={{ type: "spring", stiffness: 300, damping: 30 }}
-                  className="bg-background flex flex-col h-full border-l border-border/50 shrink-0 min-w-0 overflow-hidden"
-                >
-                  <div className="w-full min-w-0 flex flex-col h-full">
-                    <Suspense fallback={<LazyPanelFallback label="Loading Artifact..." />}>
-                      <ArtifactRenderer
-                        artifact={currentArtifact}
-                        onClose={() => setCurrentArtifact(null)}
-                        activeDraft={draftContent}
-                        onApplyDraft={handleDraftChange}
-                      />
-                    </Suspense>
-                  </div>
-                </motion.div>
-              )}
             </div>
           </div>
 
@@ -1519,7 +1520,15 @@ export default function App() {
               fallback={
                 shell.rightSidebarOpen ? (
                   <div
-                    style={{ width: `${shell.rightSidebarWidth}px` }}
+                    style={{
+                      width: `${
+                        !isBenchmarking &&
+                        rightSidebarTab === "doc" &&
+                        shell.isRightPanelExpanded
+                          ? Math.max(shell.rightSidebarWidth, shell.expandedRightSidebarWidth)
+                          : shell.rightSidebarWidth
+                      }px`,
+                    }}
                     className="h-full border-l border-border/50 bg-background shrink-0 flex items-center justify-center print:hidden"
                   >
                     <LazyPanelFallback label="Loading Controls..." />
@@ -1605,6 +1614,11 @@ export default function App() {
                 removeStopSequence={shell.removeStopSequence}
                 customApiAddons={appSettings.customApiAddons}
                 onOpenExecutableFunctions={handleOpenExecutableFunctions}
+                requestedArtifact={requestedArtifact}
+                onSendCommentsToChat={handleSendArtifactCommentsToChat}
+                isRightPanelExpanded={shell.isRightPanelExpanded}
+                expandedRightSidebarWidth={shell.expandedRightSidebarWidth}
+                onToggleRightPanelExpanded={shell.toggleRightPanelExpanded}
               />
             </Suspense>
           )}

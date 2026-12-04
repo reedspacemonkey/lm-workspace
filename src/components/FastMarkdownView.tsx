@@ -2,10 +2,15 @@ import React, { memo, useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import {
   AlertTriangle,
+  BookOpen,
   Check,
+  Code2,
   Copy,
+  ExternalLink,
   EyeOff,
+  FileText,
   GitPullRequest,
+  Laptop,
   Loader2,
   Play,
   Terminal,
@@ -18,15 +23,41 @@ import {
   buildWebArtifactSrcdoc,
   classifyCodeLanguage,
 } from "@/lib/codeBlockActions";
+import {
+  getArtifactTypeDisplayLabel,
+  inferArtifactTitle,
+  isCodeModuleLanguage,
+  mapArtifactLanguageToDocType,
+  parseArtifactTagAttributes,
+  type DocType,
+} from "@/lib/docWorkstation";
 import { sanitizeMarkdownHref, sanitizeMarkdownImageSrc } from "@/lib/serverSecurity";
 import type { PythonExecutionResult } from "@/lib/pythonRunner";
 import { cn, copyToClipboard as copyTextToClipboard } from "@/lib/utils";
 import { toast } from "sonner";
 
+export interface ArtifactOpenMeta {
+  title?: string;
+  identifier?: string;
+}
+
+export interface ArtifactBlockData {
+  tag: "artifact" | "canvas";
+  identifier?: string;
+  title: string;
+  language: string;
+  docType: DocType;
+  content: string;
+  isStreaming: boolean;
+  ordinal: number;
+  version?: number;
+}
+
 interface FastMarkdownViewProps {
   content: string;
   onChange?: (newContent: string) => void;
   className?: string;
+  onOpenArtifact?: (code: string, language: string, meta?: ArtifactOpenMeta) => void;
 }
 
 export interface MarkdownBlockData {
@@ -36,6 +67,7 @@ export interface MarkdownBlockData {
   hasUnclosedFence: boolean;
   isMathBlock: boolean;
   isTableBlock: boolean;
+  artifactBlock?: ArtifactBlockData;
 }
 
 // Lazy KaTeX loader so non-math chats never parse or bundle math-vendor CSS/JS
@@ -181,8 +213,118 @@ const SafeMarkdownImage = memo(
 );
 SafeMarkdownImage.displayName = "SafeMarkdownImage";
 
+const InlineArtifactCard = memo(
+  ({
+    artifact,
+    onOpenArtifact,
+  }: {
+    artifact: ArtifactBlockData;
+    onOpenArtifact?: (code: string, language: string, meta?: ArtifactOpenMeta) => void;
+  }) => {
+    const typeLabel = getArtifactTypeDisplayLabel(artifact.docType, artifact.language);
+    const lineCount = useMemo(
+      () => (artifact.content ? artifact.content.split("\n").length : 0),
+      [artifact.content]
+    );
+
+    const Icon =
+      artifact.docType === "latex"
+        ? BookOpen
+        : artifact.docType === "slides"
+          ? Laptop
+          : artifact.docType === "html_jsx" || isCodeModuleLanguage(artifact.language)
+            ? Code2
+            : FileText;
+
+    const handleOpen = () => {
+      const meta: ArtifactOpenMeta = {
+        title: artifact.title,
+        identifier: artifact.identifier,
+      };
+      if (onOpenArtifact) {
+        onOpenArtifact(artifact.content, artifact.language, meta);
+      } else {
+        window.dispatchEvent(
+          new CustomEvent("open-artifact", {
+            detail: {
+              code: artifact.content,
+              language: artifact.language,
+              title: artifact.title,
+              identifier: artifact.identifier,
+            },
+          })
+        );
+      }
+    };
+
+    return (
+      <div
+        onClick={handleOpen}
+        className="my-3 not-prose group/artifact flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl border border-border/60 bg-muted/30 hover:bg-muted/55 hover:border-primary/40 transition-colors cursor-pointer select-none"
+      >
+        <div className="flex items-center gap-3 min-w-0 flex-1">
+          <div className="w-8 h-8 rounded-lg bg-primary/10 border border-primary/20 flex items-center justify-center shrink-0 text-primary">
+            {artifact.isStreaming ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <Icon className="w-4 h-4" />
+            )}
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="text-xs font-semibold text-foreground truncate">
+                {artifact.title}
+              </span>
+              {artifact.version && artifact.version > 1 && (
+                <span className="text-[11px] font-mono text-primary bg-primary/10 border border-primary/20 px-1.5 py-0.2 rounded shrink-0">
+                  v{artifact.version}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground mt-0.5 truncate">
+              <span className="font-medium text-foreground/75">{typeLabel}</span>
+              {artifact.isStreaming ? (
+                <span className="font-mono text-primary">· Writing artifact...</span>
+              ) : (
+                lineCount > 0 && (
+                  <span className="font-mono tabular-nums">
+                    · {lineCount} {lineCount === 1 ? "line" : "lines"}
+                  </span>
+                )
+              )}
+            </div>
+          </div>
+        </div>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          className="h-7 px-2.5 text-[11px] font-medium gap-1 shrink-0 rounded-lg bg-background/80 hover:bg-background border-border/60 cursor-pointer"
+          aria-label={`Open artifact ${artifact.title}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            handleOpen();
+          }}
+        >
+          <span>Open</span>
+          <ExternalLink className="w-3 h-3" />
+        </Button>
+      </div>
+    );
+  }
+);
+InlineArtifactCard.displayName = "InlineArtifactCard";
+
 const CodeBlockCard = memo(
-  ({ language, code }: { language: string; code: string }) => {
+  ({
+    language,
+    code,
+    onOpenArtifact,
+  }: {
+    language: string;
+    code: string;
+    onOpenArtifact?: (code: string, language: string, meta?: ArtifactOpenMeta) => void;
+  }) => {
     const { langLower, isPython, isWebArtifact, isNodeOrShell } = useMemo(
       () => classifyCodeLanguage(language),
       [language]
@@ -200,6 +342,8 @@ const CodeBlockCard = memo(
     const [isOutputDrawerOpen, setIsOutputDrawerOpen] = useState(false);
 
     const lineCount = useMemo(() => (code ? code.split("\n").length : 0), [code]);
+    const isSubstantialCodeArtifact =
+      !isWebArtifact && !isNodeOrShell && (lineCount >= 5 || isCodeModuleLanguage(langLower));
 
     useEffect(() => {
       return () => {
@@ -224,7 +368,16 @@ const CodeBlockCard = memo(
     };
 
     const runArtifact = () => {
-      window.dispatchEvent(new CustomEvent("open-artifact", { detail: { code, language } }));
+      const inferredTitle = inferArtifactTitle(code, language || "text", 1);
+      if (onOpenArtifact) {
+        onOpenArtifact(code, language || "text", { title: inferredTitle });
+      } else {
+        window.dispatchEvent(
+          new CustomEvent("open-artifact", {
+            detail: { code, language: language || "text", title: inferredTitle },
+          })
+        );
+      }
     };
 
     const handleExecutePython = async () => {
@@ -353,10 +506,25 @@ const CodeBlockCard = memo(
                 size="sm"
                 className="h-6 text-[11px] px-2 gap-1 text-sky-400 hover:text-sky-300 hover:bg-sky-500/10 whitespace-nowrap shrink-0 cursor-pointer"
                 onClick={runArtifact}
-                title="Send to WebContainer Terminal sandbox"
+                title="Open in Artifacts & Terminal sandbox"
               >
                 <Terminal className="w-3 h-3 text-sky-400" />
                 <span>Terminal</span>
+              </Button>
+            )}
+
+            {isSubstantialCodeArtifact && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-6 text-[11px] px-2 gap-1 text-amber-400 hover:text-amber-300 hover:bg-amber-500/10 whitespace-nowrap shrink-0 cursor-pointer"
+                onClick={runArtifact}
+                title="Open in Artifacts drawer"
+                aria-label="Open code block in Artifacts"
+              >
+                <ExternalLink className="w-3 h-3 text-amber-400" />
+                <span>Open</span>
               </Button>
             )}
 
@@ -545,8 +713,9 @@ function isTableSeparatorLine(line: string): boolean {
 }
 
 /**
- * Line-by-line block splitter that respects fenced code blocks, $$ math blocks,
- * and GFM tables so streaming tokens at the tail never cause settled blocks to re-parse.
+ * Line-by-line block splitter that respects fenced code blocks, <artifact>/<canvas> tags
+ * (both closed and streaming unclosed), $$ math blocks, and GFM tables so streaming tokens
+ * at the tail never cause settled blocks to re-parse or flood chat bubbles with raw HTML.
  */
 export function splitMarkdownIntoBlocks(markdown: string): MarkdownBlockData[] {
   if (!markdown) return [];
@@ -560,6 +729,14 @@ export function splitMarkdownIntoBlocks(markdown: string): MarkdownBlockData[] {
   let fenceLen = 0;
   let inMathBlock = false;
   let inTableBlock = false;
+
+  let inArtifact = false;
+  let artifactTag: "artifact" | "canvas" = "artifact";
+  let artifactAttrs = "";
+  let artifactStartLine = 0;
+  let artifactLines: string[] = [];
+  let artifactOrdinal = 0;
+  const artifactVersionMap = new Map<string, number>();
 
   const flushBlock = (unclosedFence = false) => {
     if (currentLines.length === 0) return;
@@ -581,9 +758,72 @@ export function splitMarkdownIntoBlocks(markdown: string): MarkdownBlockData[] {
     currentLines = [];
   };
 
+  const emitArtifactBlock = (
+    tag: "artifact" | "canvas",
+    attrs: string,
+    bodyLines: string[],
+    startLine: number,
+    isStreaming: boolean
+  ) => {
+    const body = bodyLines.join("\n").trim();
+    if (!body && !isStreaming) return;
+    artifactOrdinal += 1;
+    const parsed = parseArtifactTagAttributes(attrs);
+    const docType = mapArtifactLanguageToDocType(parsed.language, body);
+    const title = parsed.title || inferArtifactTitle(body, parsed.language, artifactOrdinal);
+    const logicalKey = (parsed.identifier || title).trim().toLowerCase();
+    const version = (artifactVersionMap.get(logicalKey) || 0) + 1;
+    artifactVersionMap.set(logicalKey, version);
+    const rawTag = `<${tag}${attrs}>${body}${isStreaming ? "" : `</${tag}>`}`;
+    blocks.push({
+      key: `art-${startLine}-${blocks.length}`,
+      raw: rawTag,
+      startLine,
+      hasUnclosedFence: false,
+      isMathBlock: false,
+      isTableBlock: false,
+      artifactBlock: {
+        tag,
+        identifier: parsed.identifier || title.trim().toLowerCase(),
+        title,
+        language: parsed.language,
+        docType,
+        content: body,
+        isStreaming,
+        ordinal: artifactOrdinal,
+        version,
+      },
+    });
+  };
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const trimmed = line.trim();
+
+    if (inArtifact) {
+      const closeRe = new RegExp(`<\\/${artifactTag}>`, "i");
+      const closeMatch = closeRe.exec(line);
+      if (closeMatch) {
+        const beforeClose = line.slice(0, closeMatch.index);
+        if (beforeClose.length > 0) {
+          artifactLines.push(beforeClose);
+        }
+        emitArtifactBlock(artifactTag, artifactAttrs, artifactLines, artifactStartLine, false);
+        inArtifact = false;
+        artifactAttrs = "";
+        artifactLines = [];
+        const afterClose = line.slice(closeMatch.index + closeMatch[0].length).trim();
+        if (afterClose) {
+          blockStartLine = i;
+          currentLines.push(afterClose);
+        } else {
+          blockStartLine = i + 1;
+        }
+      } else {
+        artifactLines.push(line);
+      }
+      continue;
+    }
 
     if (inFence) {
       currentLines.push(line);
@@ -616,6 +856,40 @@ export function splitMarkdownIntoBlocks(markdown: string): MarkdownBlockData[] {
       fenceChar = fenceOpen[1][0];
       fenceLen = fenceOpen[1].length;
       currentLines.push(line);
+      continue;
+    }
+
+    const openArtifactMatch = line.match(/<(artifact|canvas)\b([^>]*)>/i);
+    if (openArtifactMatch && openArtifactMatch.index !== undefined) {
+      const beforeOpen = line.slice(0, openArtifactMatch.index);
+      if (beforeOpen.trim().length > 0) {
+        if (currentLines.length === 0) blockStartLine = i;
+        currentLines.push(beforeOpen);
+      }
+      flushBlock(false);
+
+      const tag = openArtifactMatch[1].toLowerCase() as "artifact" | "canvas";
+      const attrs = openArtifactMatch[2] || "";
+      const afterOpen = line.slice(openArtifactMatch.index + openArtifactMatch[0].length);
+      const sameLineCloseRe = new RegExp(`<\\/${tag}>`, "i");
+      const sameLineClose = sameLineCloseRe.exec(afterOpen);
+      if (sameLineClose) {
+        const inlineBody = afterOpen.slice(0, sameLineClose.index);
+        emitArtifactBlock(tag, attrs, [inlineBody], i, false);
+        const remainder = afterOpen.slice(sameLineClose.index + sameLineClose[0].length).trim();
+        if (remainder) {
+          blockStartLine = i;
+          currentLines.push(remainder);
+        } else {
+          blockStartLine = i + 1;
+        }
+      } else {
+        inArtifact = true;
+        artifactTag = tag;
+        artifactAttrs = attrs;
+        artifactStartLine = i;
+        artifactLines = afterOpen.length > 0 ? [afterOpen] : [];
+      }
       continue;
     }
 
@@ -660,7 +934,11 @@ export function splitMarkdownIntoBlocks(markdown: string): MarkdownBlockData[] {
     }
   }
 
-  flushBlock(inFence);
+  if (inArtifact) {
+    emitArtifactBlock(artifactTag, artifactAttrs, artifactLines, artifactStartLine, true);
+  } else {
+    flushBlock(inFence);
+  }
   return blocks;
 }
 
@@ -755,11 +1033,13 @@ function renderChildrenWithInlineMath(children: React.ReactNode): React.ReactNod
 interface MarkdownBlockProps {
   block: MarkdownBlockData;
   onToggleCheckbox?: (blockStartLine: number, relativeLineIdx: number) => void;
+  onOpenArtifact?: (code: string, language: string, meta?: ArtifactOpenMeta) => void;
 }
 
 const MarkdownBlock = memo(
-  ({ block, onToggleCheckbox }: MarkdownBlockProps) => {
+  ({ block, onToggleCheckbox, onOpenArtifact }: MarkdownBlockProps) => {
     const hasClosedCodeFence =
+      !block.artifactBlock &&
       !block.hasUnclosedFence &&
       (block.raw.includes("```") || block.raw.includes("~~~"));
 
@@ -782,6 +1062,15 @@ const MarkdownBlock = memo(
       () => (syntaxPlugin ? [syntaxPlugin] : undefined),
       [syntaxPlugin]
     );
+
+    if (block.artifactBlock) {
+      return (
+        <InlineArtifactCard
+          artifact={block.artifactBlock}
+          onOpenArtifact={onOpenArtifact}
+        />
+      );
+    }
 
     // Unclosed trailing code fence during active streaming: lightweight monospace render
     if (block.hasUnclosedFence) {
@@ -881,7 +1170,13 @@ const MarkdownBlock = memo(
               const langMatch = className.match(/language-([^\s]+)/);
               const language = langMatch ? langMatch[1] : "";
               const rawCode = extractPlainText(codeEl.props.children).replace(/\n$/, "");
-              return <CodeBlockCard language={language} code={rawCode} />;
+              return (
+                <CodeBlockCard
+                  language={language}
+                  code={rawCode}
+                  onOpenArtifact={onOpenArtifact}
+                />
+              );
             }
             return <pre>{children}</pre>;
           },
@@ -913,7 +1208,11 @@ const MarkdownBlock = memo(
     prev.block.raw === next.block.raw &&
     prev.block.hasUnclosedFence === next.block.hasUnclosedFence &&
     prev.block.startLine === next.block.startLine &&
-    prev.onToggleCheckbox === next.onToggleCheckbox
+    prev.block.artifactBlock?.content === next.block.artifactBlock?.content &&
+    prev.block.artifactBlock?.isStreaming === next.block.artifactBlock?.isStreaming &&
+    prev.block.artifactBlock?.title === next.block.artifactBlock?.title &&
+    prev.onToggleCheckbox === next.onToggleCheckbox &&
+    prev.onOpenArtifact === next.onOpenArtifact
 );
 MarkdownBlock.displayName = "MarkdownBlock";
 
@@ -931,7 +1230,7 @@ function extractPlainText(node: React.ReactNode): string {
 }
 
 export const FastMarkdownView = memo(
-  ({ content, onChange, className }: FastMarkdownViewProps) => {
+  ({ content, onChange, className, onOpenArtifact }: FastMarkdownViewProps) => {
     const blocks = useMemo(() => splitMarkdownIntoBlocks(content), [content]);
 
     const handleToggleCheckbox = useMemo(() => {
@@ -963,6 +1262,7 @@ export const FastMarkdownView = memo(
             key={block.key}
             block={block}
             onToggleCheckbox={handleToggleCheckbox}
+            onOpenArtifact={onOpenArtifact}
           />
         ))}
       </div>

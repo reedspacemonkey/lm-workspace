@@ -14,7 +14,7 @@ The tiers below run cheapest first. Run each tier the project has; skip a tier o
 
 ## 2. Unit and integration tests
 * Use the runtime's own runner: Vitest for Vite projects (`npm test` / `npx vitest run --exclude 'tests/e2e/**'`), `pytest` for Python, `cargo test` for Rust, `go test ./...` for Go.
-* Active suites (256 offline unit tests total across 47 files):
+* Active suites (262 offline unit tests total across 48 files):
   - `tests/unit/workspace.test.ts` (10 tests): `vectorRAG`, `FastMarkdownView` block splitter, `chatTitle`, `TokenBucket` rate limiter, and `InBrowserGit`.
   - `tests/unit/advanced.test.ts` (7 tests): `yjsDraft` CRDT convergence, `workspaceHelpers` (domain classification, context budget, SDK snippets, export filenames), `pythonRunner` worker guardrails, and `mcpClient` gateway discovery.
   - `tests/unit/toolExecutor.test.ts` (5 tests): HITL approval gating, `autonomousSelfHeal` loop iteration cap (`MAX_SELF_HEAL_ATTEMPTS = 3`), session/vector RAG search, HTML-to-text sanitization, and batch status formatting.
@@ -62,6 +62,7 @@ The tiers below run cheapest first. Run each tier the project has; skip a tier o
   - `tests/unit/p52Modules.test.ts` (4 tests): `isConfiguredModelId` & `normalizeLegacyModelId` / `normalizeGenerationParams` fallback of unavailable/removed model IDs to `"gemini-flash-latest"` with thinking level re-normalization, `loadSession` historical `msg.modelMetadata` preservation & fallback toast notification, and multi-tab `uaw-db` `blocking()` / `terminated()` connection teardown & recovery.
   - `tests/unit/p53Modules.test.ts` (5 tests): `65536` / per-model `getModelMaxOutputTokens` & Plain-LLM defaults (`DEFAULT_GENERATION_PARAMS`), `llamacpp-local` `seed` forwarding, OpenAPI 3.0.3 `sanitizeOpenApiResponseSchema` & `resolveToolConflictPlan`, `extractLegacyApiKeySecrets` / `normalizeAppSettings` secret stripping, and `ToolSecretStore` (`0600` `.uaw-tool-secrets.json`) + `executeServerToolRequest` + `executeSandboxedJavaScript` runtime execution.
   - `tests/unit/p54Modules.test.ts` (4 tests): Tooltip Diet removal from text-labeled tabs/chips/steering/Style/title controls, dark-mode Sonner `<Toaster />` theming, `MoreHorizontal` handle-only dragging & empty-workspace `New Folder` button in `WorkspaceSidebar.tsx`, and empty `@` mention popover state (`computeMentionSuggestions`).
+  - `tests/unit/p55Modules.test.ts` (6 tests): Closed & streaming `<artifact>`/`<canvas>` card parsing (`splitMarkdownIntoBlocks`), session artifact grouping/versioning & Claude-style Preview vs Code defaults (`groupSessionArtifacts`, `getDefaultArtifactSurfaceView`), `buildArtifactCommentsPrompt` composer handoff, `ARTIFACT_SYSTEM_DIRECTIVE` 10-toggle settings/context gating, unified `DocBuilder` drawer without center-split overlay, and `stripArtifactTagsForPreview` leak prevention across tick previews, outline, and Suspense fallbacks.
 * **Vitest also collects Playwright's `*.spec` files** and fails on them. Keep browser tests in `tests/e2e/` (`playwright.config.mjs` & `tests/e2e/smoke.spec.mjs` configured) and run Vitest with `npx vitest run --exclude 'tests/e2e/**'` (configured in `package.json` `"test"`).
 
 ## 3. Smoke tests (Playwright)

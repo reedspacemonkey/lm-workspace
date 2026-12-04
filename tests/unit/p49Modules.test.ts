@@ -60,17 +60,19 @@ describe("P49 Critical Data-Contract, Crash, Sync & Provider Audit Fixes", () =>
     expect(rcpSrc).toContain("messages={messages}");
   });
 
-  it("2. ArtifactRenderer wires single-toast handleDraftChange and removes w-[50vw] overflow", () => {
+  it("2. Unified Artifacts drawer routes clicks to RightControlPanel -> DocBuilder with single-toast draft updates", () => {
     const appSrc = fs.readFileSync(path.join(ROOT, "src/App.tsx"), "utf8");
     expect(appSrc).not.toContain("w-[50vw]");
-    expect(appSrc).toContain("onApplyDraft={handleDraftChange}");
+    expect(appSrc).not.toContain("<ArtifactRenderer");
+    expect(appSrc).toContain("handleDraftChange={handleDraftChange}");
+    expect(appSrc).toContain("requestedArtifact={requestedArtifact}");
     expect(appSrc).not.toContain("Applied artifact changes to active document draft!");
 
-    const rendererSrc = fs.readFileSync(
-      path.join(ROOT, "src/components/ArtifactRenderer.tsx"),
+    const docBuilderSrc = fs.readFileSync(
+      path.join(ROOT, "src/components/DocBuilder.tsx"),
       "utf8"
     );
-    expect(rendererSrc).toContain("overflow-x-auto");
+    expect(docBuilderSrc).toContain("overflow-x-auto");
   });
 
   it("3. normalizeGenerationParams recovers legacy/imported sessions missing stopSequences or defaults", () => {

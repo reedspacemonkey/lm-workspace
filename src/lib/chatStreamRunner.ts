@@ -107,6 +107,8 @@ export async function runChatGeneration(ctx: StreamRunContext): Promise<void> {
     elements: {
       includeBaseInstruction: appSettings.sysIncludeBaseInstruction !== false,
       includeAgenticDirective: appSettings.sysIncludeAgenticDirective !== false,
+      includeArtifactDirective:
+        appSettings.sysIncludeArtifactDirective !== false && !params.structuredOutputEnabled,
       includeKnowledgeMentions: appSettings.sysIncludeKnowledgeMentions !== false,
       includeDraftContext: appSettings.sysIncludeDraftContext !== false,
       includeProjectContext: appSettings.sysIncludeProjectContext !== false,

@@ -22,6 +22,11 @@ You are currently executing inside a fully autonomous Agentic Workspace. You hav
 - If your execution results in errors or warnings, analyze them, fix your code, and run it again.
 - Continue iterating and calling tools as needed. Your environment is equipped with recursive auto-execution loops, meaning you can loop and run code multiple times continuously to complete complex multi-step tasks.`;
 
+export const ARTIFACT_SYSTEM_DIRECTIVE = `### ARTIFACTS ###
+Only when producing a substantial standalone deliverable (interactive HTML/React UI, SVG/Mermaid diagram, math graph JSON, LaTeX manuscript, slide deck, or complete script — never for casual replies or brief snippets), wrap it cleanly in:
+<artifact id="kebab-case-id" type="react|html|svg|mermaid|graph|markdown|latex|slides|python|typescript" title="Concise Title">...</artifact>
+When revising a prior artifact, reuse the same \`id\` and emit the complete updated content.`;
+
 export interface VectorSearchHit {
   chunk: {
     sourceId: string;
@@ -34,6 +39,7 @@ export interface VectorSearchHit {
 export interface SystemInstructionElementFlags {
   includeBaseInstruction: boolean;
   includeAgenticDirective: boolean;
+  includeArtifactDirective: boolean;
   includeKnowledgeMentions: boolean;
   includeDraftContext: boolean;
   includeProjectContext: boolean;
@@ -73,6 +79,7 @@ export function assemblePromptContext({
 }: AssemblePromptContextInput): string {
   const includeBase = elements?.includeBaseInstruction !== false;
   const includeAgentic = elements?.includeAgenticDirective !== false;
+  const includeArtifacts = elements?.includeArtifactDirective === true;
   const includeKnowledge = elements?.includeKnowledgeMentions !== false;
   const includeDraft = elements?.includeDraftContext !== false;
   const includeProject = elements?.includeProjectContext !== false;
@@ -83,6 +90,10 @@ export function assemblePromptContext({
 
   if (isAgenticMode && includeAgentic) {
     resolvedSystemInstruction += `\n\n${AGENTIC_SYSTEM_DIRECTIVE}`;
+  }
+
+  if (includeArtifacts) {
+    resolvedSystemInstruction += `\n\n${ARTIFACT_SYSTEM_DIRECTIVE}`;
   }
 
   const lowerContent = lastUserContent.toLowerCase();

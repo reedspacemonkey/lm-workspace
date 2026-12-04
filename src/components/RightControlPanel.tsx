@@ -108,6 +108,7 @@ const preloadRightPanelPresets = () => import("./RightPanelPresets");
 const DocBuilder = lazy(() =>
   import("./DocBuilder").then((m) => ({ default: m.DocBuilder }))
 );
+import type { RequestedArtifactTarget } from "./DocBuilder";
 const WebContainerPanel = lazy(() =>
   import("./WebContainerPanel").then((m) => ({ default: m.WebContainerPanel }))
 );
@@ -386,6 +387,11 @@ export interface RightControlPanelProps {
   removeStopSequence: (seq: string) => void;
   customApiAddons?: CustomApiAddon[];
   onOpenExecutableFunctions?: () => void;
+  requestedArtifact?: RequestedArtifactTarget | null;
+  onSendCommentsToChat?: (prompt: string) => void;
+  isRightPanelExpanded?: boolean;
+  expandedRightSidebarWidth?: number;
+  onToggleRightPanelExpanded?: () => void;
 }
 
 export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
@@ -464,6 +470,11 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
   removeStopSequence,
   customApiAddons = [],
   onOpenExecutableFunctions,
+  requestedArtifact = null,
+  onSendCommentsToChat,
+  isRightPanelExpanded = false,
+  expandedRightSidebarWidth = 640,
+  onToggleRightPanelExpanded,
 }) => {
   const draftFocusTimerRef = React.useRef<number | null>(null);
   const [hasOpenedDocTab, setHasOpenedDocTab] = useState(
@@ -651,6 +662,11 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
     enabledCustomAddonsCount,
   ]);
 
+  const activePanelWidth =
+    !isBenchmarking && rightSidebarTab === "doc" && isRightPanelExpanded
+      ? Math.max(rightSidebarWidth, expandedRightSidebarWidth)
+      : rightSidebarWidth;
+
   return (
     <div className="relative z-30 flex h-full print:hidden">
       {rightSidebarOpen && (
@@ -667,7 +683,7 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
       )}
       <motion.div
         initial={false}
-        animate={{ width: rightSidebarOpen ? `${rightSidebarWidth}px` : "0px" }}
+        animate={{ width: rightSidebarOpen ? `${activePanelWidth}px` : "0px" }}
         transition={
           isDraggingRightSidebar
             ? { duration: 0 }
@@ -682,7 +698,7 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
       >
         <div
           className="flex flex-col h-full"
-          style={{ width: `${rightSidebarWidth}px` }}
+          style={{ width: `${activePanelWidth}px` }}
         >
           <div className="px-4 border-b flex items-center justify-between h-14 shrink-0 overflow-hidden whitespace-nowrap">
             <div className="flex items-center gap-2 flex-1 min-w-0">
@@ -890,6 +906,10 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
                       sessions={sessions}
                       messages={messages}
                       currentSessionId={currentSessionId}
+                      requestedArtifact={requestedArtifact}
+                      onSendCommentsToChat={onSendCommentsToChat}
+                      isPanelExpanded={isRightPanelExpanded}
+                      onTogglePanelExpanded={onToggleRightPanelExpanded}
                     />
                   </Suspense>
                 </div>

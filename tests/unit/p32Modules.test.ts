@@ -197,11 +197,11 @@ describe("P32 Audit: Print Timer Disposal, WebGPU Cleanup, Backend Sync/Live Lif
     expect(settingsDataSrc).toContain("triggerBlobDownload");
     expect(settingsDataSrc).not.toContain("data:text/json;charset=utf-8");
 
-    const artifactRendererSrc = fs.readFileSync(
-      path.join(root, "src/components/ArtifactRenderer.tsx"),
+    const docBuilderSrc = fs.readFileSync(
+      path.join(root, "src/components/DocBuilder.tsx"),
       "utf8"
     );
-    expect(artifactRendererSrc).toContain("triggerBlobDownload");
-    expect(artifactRendererSrc).not.toContain("URL.revokeObjectURL");
+    expect(docBuilderSrc).toContain("triggerBlobDownload");
+    expect(docBuilderSrc).not.toContain("URL.revokeObjectURL");
   });
 });

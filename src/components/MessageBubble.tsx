@@ -30,6 +30,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { cn, copyToClipboard } from "@/lib/utils";
+import { stripArtifactTagsForPreview } from "@/lib/docWorkstation";
 import { toast } from "sonner";
 import type { Message } from "@/services/geminiService";
 import { getModelDisplayName } from "@/constants/models";
@@ -145,7 +146,11 @@ interface MessageBubbleProps {
   onFork: (idx: number) => void;
   onCapture: (idx: number) => void;
   onEditSubmit: (idx: number, newContent: string, isCheckboxToggle?: boolean) => void;
-  onOpenArtifact?: (code: string, language: string) => void;
+  onOpenArtifact?: (
+    code: string,
+    language: string,
+    meta?: { title?: string; identifier?: string }
+  ) => void;
   onAddNote: (idx: number, text: string) => void;
   onDeleteNote: (idx: number, noteId: string) => void;
   showNotes: boolean;
@@ -168,6 +173,7 @@ export const MessageBubble = memo(
     onFork,
     onCapture,
     onEditSubmit,
+    onOpenArtifact,
     onAddNote,
     onDeleteNote,
     showNotes,
@@ -238,8 +244,11 @@ export const MessageBubble = memo(
                     />
                   )}
                   {parsedMain.mainContent ? (
-                    <Suspense fallback={<div className="whitespace-pre-wrap text-sm leading-relaxed">{parsedMain.mainContent}</div>}>
-                      <FastMarkdownView content={parsedMain.mainContent} />
+                    <Suspense fallback={<div className="whitespace-pre-wrap text-sm leading-relaxed">{stripArtifactTagsForPreview(parsedMain.mainContent)}</div>}>
+                      <FastMarkdownView
+                        content={parsedMain.mainContent}
+                        onOpenArtifact={onOpenArtifact}
+                      />
                     </Suspense>
                   ) : (
                     <div className="flex gap-2 items-center h-5 px-1 text-muted-foreground text-xs">
@@ -289,8 +298,11 @@ export const MessageBubble = memo(
                     />
                   )}
                   {parsedCompare.mainContent ? (
-                    <Suspense fallback={<div className="whitespace-pre-wrap text-sm leading-relaxed">{parsedCompare.mainContent}</div>}>
-                      <FastMarkdownView content={parsedCompare.mainContent} />
+                    <Suspense fallback={<div className="whitespace-pre-wrap text-sm leading-relaxed">{stripArtifactTagsForPreview(parsedCompare.mainContent)}</div>}>
+                      <FastMarkdownView
+                        content={parsedCompare.mainContent}
+                        onOpenArtifact={onOpenArtifact}
+                      />
                     </Suspense>
                   ) : (
                     <div className="flex gap-2 items-center h-5 px-1 text-muted-foreground text-xs">
@@ -692,10 +704,11 @@ export const MessageBubble = memo(
                             />
                           </Suspense>
                         ) : (
-                          <Suspense fallback={<div className="whitespace-pre-wrap text-sm leading-relaxed">{mainContent}</div>}>
+                          <Suspense fallback={<div className="whitespace-pre-wrap text-sm leading-relaxed">{stripArtifactTagsForPreview(mainContent)}</div>}>
                             <FastMarkdownView
                               content={mainContent}
                               className={msg.role === "user" ? "prose-invert" : undefined}
+                              onOpenArtifact={onOpenArtifact}
                               onChange={(val) => {
                                 let fullNewContent = val;
                                 if (thinkContent) {

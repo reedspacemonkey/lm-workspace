@@ -6,7 +6,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import type { GenerationParams, Message } from "../services/geminiService";
-import type { Artifact } from "../components/ArtifactRenderer";
 import type { AppSettings } from "../constants/settings";
 import {
   DEFAULT_GENERATION_PARAMS,
@@ -25,6 +24,7 @@ import {
   triggerBlobDownload,
 } from "../lib/workspaceArchive";
 import { collectUniqueUserPrompts } from "../lib/workspaceHelpers";
+import { stripArtifactTagsForPreview } from "../lib/docWorkstation";
 import { copyToClipboard as copyTextToClipboard } from "../lib/utils";
 import {
   resolveExclusiveSidebarsPreferenceChange,
@@ -71,7 +71,12 @@ export interface UseWorkspaceShellOptions {
   titleInput: string;
   setTitleInput: React.Dispatch<React.SetStateAction<string>>;
   setIsEditingTitle: React.Dispatch<React.SetStateAction<boolean>>;
-  setCurrentArtifact: React.Dispatch<React.SetStateAction<Artifact | null>>;
+  onOpenArtifactInDrawer?: (target: {
+    code: string;
+    language: string;
+    title?: string;
+    identifier?: string;
+  }) => void;
   setDiffReviewState: React.Dispatch<
     React.SetStateAction<{
       isOpen: boolean;
@@ -121,7 +126,7 @@ export function useWorkspaceShell(opts: UseWorkspaceShellOptions) {
     titleInput,
     setTitleInput,
     setIsEditingTitle,
-    setCurrentArtifact,
+    onOpenArtifactInDrawer,
     setDiffReviewState,
     setOpenCommand,
     setIsSemanticMapOpen,
@@ -139,9 +144,29 @@ export function useWorkspaceShell(opts: UseWorkspaceShellOptions) {
   } = opts;
 
   const [rightSidebarWidth, setRightSidebarWidth] = useState(350);
+  const [isRightPanelExpanded, setIsRightPanelExpanded] = useState(false);
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1280
+  );
   const [isDraggingRightSidebar, setIsDraggingRightSidebar] = useState(false);
   const [leftSidebarWidth, setLeftSidebarWidth] = useState(280);
   const [isDraggingLeftSidebar, setIsDraggingLeftSidebar] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handleResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener("resize", handleResize);
+    return () => window.removeEventListener("resize", handleResize);
+  }, []);
+
+  const expandedRightSidebarWidth = Math.max(
+    460,
+    Math.min(Math.round(viewportWidth * 0.54), 720)
+  );
+
+  const toggleRightPanelExpanded = useCallback(() => {
+    setIsRightPanelExpanded((prev) => !prev);
+  }, []);
 
   const [leftSidebarOpen, setLeftSidebarOpenState] = useState(true);
   const [rightSidebarOpen, setRightSidebarOpenState] = useState(
@@ -529,10 +554,12 @@ export function useWorkspaceShell(opts: UseWorkspaceShellOptions) {
     };
     const handleOpenArtifactEvent = (e: any) => {
       if (e.detail?.code && e.detail?.language) {
-        onUnlockArtifacts?.();
-        setCurrentArtifact({
+        openRightPanel("doc");
+        onOpenArtifactInDrawer?.({
           code: e.detail.code,
           language: e.detail.language,
+          title: e.detail.title,
+          identifier: e.detail.identifier,
         });
       }
     };
@@ -579,8 +606,8 @@ export function useWorkspaceShell(opts: UseWorkspaceShellOptions) {
     };
   }, [
     draftContentRef,
-    onUnlockArtifacts,
-    setCurrentArtifact,
+    onOpenArtifactInDrawer,
+    openRightPanel,
     setDiffReviewState,
     setInput,
     setIsBenchmarking,
@@ -736,13 +763,14 @@ export function useWorkspaceShell(opts: UseWorkspaceShellOptions) {
         const el = document.getElementById(`msg-${id}`);
         if (el) {
           const relativeTop = (el.offsetTop / scrollHeight) * 100;
+          const cleanPreview = stripArtifactTagsForPreview(m.content || "");
           return {
             id,
             top: relativeTop,
             isUser: m.role === "user",
-            preview: m.content
-              ? m.content.slice(0, 240).replace(/\n+/g, " ").trim() +
-                (m.content.length > 240 ? "..." : "")
+            preview: cleanPreview
+              ? cleanPreview.slice(0, 240).replace(/\n+/g, " ").trim() +
+                (cleanPreview.length > 240 ? "..." : "")
               : "Empty message",
           };
         }
@@ -1284,6 +1312,9 @@ export function useWorkspaceShell(opts: UseWorkspaceShellOptions) {
     hasOpenedRightPanel,
     leftSidebarWidth,
     rightSidebarWidth,
+    expandedRightSidebarWidth,
+    isRightPanelExpanded,
+    toggleRightPanelExpanded,
     isDraggingLeftSidebar,
     isDraggingRightSidebar,
     openLeftDrawer,
