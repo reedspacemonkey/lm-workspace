@@ -462,54 +462,49 @@ export async function executeSingleAgentToolCall(
           };
         } else {
           const safeUrl = urlCheck.url.toString();
-          const fetchOpts =
+          const timeoutSignal =
             typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
-              ? { signal: AbortSignal.timeout(15000) }
+              ? AbortSignal.timeout(15000)
               : undefined;
-          let text = "";
+
+          const proxyRes = await doFetch("/api/web/fetch", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url: safeUrl }),
+            signal: timeoutSignal,
+          });
+
+          const rawBody = await readBoundedResponseText(proxyRes, MAX_TOOL_READ_FILE_CHARS * 4);
+          let payload: any = null;
           try {
-            const res = await doFetch(safeUrl, fetchOpts);
-            if (res.ok) {
-              text = await readBoundedResponseText(res, MAX_TOOL_READ_FILE_CHARS);
-            } else {
-              await res.body?.cancel?.().catch(() => {});
-              throw new Error(`Status ${res.status}`);
-            }
+            payload = JSON.parse(rawBody);
           } catch {
-            const proxyUrl = `https://api.allorigins.win/get?url=${encodeURIComponent(safeUrl)}`;
-            const proxyRes = await doFetch(proxyUrl, fetchOpts);
-            if (proxyRes.ok) {
-              const rawProxy = await readBoundedResponseText(
-                proxyRes,
-                MAX_TOOL_READ_FILE_CHARS * 2
-              );
-              let json: any = null;
-              try {
-                json = JSON.parse(rawProxy);
-              } catch {
-                throw new Error("CORS proxy returned non-JSON payload.");
-              }
-              text =
-                json && typeof json === "object" && !Array.isArray(json) && typeof json.contents === "string"
-                  ? json.contents
-                  : "";
-            } else {
-              await proxyRes.body?.cancel?.().catch(() => {});
-              throw new Error("CORS proxy bypassed fetch failed.");
-            }
+            throw new Error(
+              proxyRes.ok
+                ? "Reader proxy returned non-JSON payload."
+                : `Reader proxy error (HTTP ${proxyRes.status})`
+            );
           }
 
-          const cappedText =
-            typeof text === "string" && text.length > MAX_TOOL_READ_FILE_CHARS
-              ? text.slice(0, MAX_TOOL_READ_FILE_CHARS)
-              : String(text || "");
-          text = stripHtmlToPlainText(cappedText);
+          if (!proxyRes.ok || !payload || payload.ok === false) {
+            throw new Error(payload?.error || `Web fetch failed (HTTP ${proxyRes.status})`);
+          }
+
+          const rawContent =
+            typeof payload.markdown === "string" && payload.markdown.trim()
+              ? payload.markdown
+              : typeof payload.text === "string"
+                ? payload.text
+                : "";
+          const text = stripHtmlToPlainText(rawContent).slice(0, MAX_TOOL_READ_FILE_CHARS);
 
           functionResult = {
             success: true,
-            url: safeUrl,
+            url: typeof payload.finalUrl === "string" ? payload.finalUrl : safeUrl,
+            title: typeof payload.title === "string" ? payload.title : undefined,
             characters_scraped: text.length,
             content: text,
+            links: Array.isArray(payload.links) ? payload.links.slice(0, 15) : undefined,
           };
         }
       } catch (e: any) {

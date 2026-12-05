@@ -29,6 +29,9 @@ import {
   sanitizeOpenApiResponseSchema,
   resolveToolConflictPlan,
   stripSecretsFromCustomAddons,
+  resolveValidatedRedirectTarget,
+  extractWebDocumentFromHtml,
+  parseDuckDuckGoHtmlResults,
 } from "./src/lib/serverSecurity";
 import { ToolSecretStore, executeServerToolRequest } from "./src/lib/toolSecretStore";
 
@@ -1587,6 +1590,283 @@ app.post("/api/mcp/disconnect", (req, res) => {
     connectedMcpServers.delete(url.trim());
   }
   res.json({ disconnected: true, url: cacheKey });
+});
+
+// 3b. SSRF-Safe Web Reader Fetch & Search Proxy Endpoints
+const MAX_WEB_FETCH_BYTES = 2 * 1024 * 1024;
+const WEB_FETCH_TIMEOUT_MS = 12_000;
+const MAX_WEB_REDIRECT_HOPS = 3;
+
+function isAllowedWebContentType(contentType: string): boolean {
+  const ct = String(contentType || "").toLowerCase().trim();
+  if (!ct) return true;
+  if (ct.startsWith("text/")) return true;
+  if (
+    ct.includes("application/json") ||
+    ct.includes("application/xml") ||
+    ct.includes("application/xhtml+xml") ||
+    ct.includes("+xml") ||
+    ct.includes("+json")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+async function readBoundedWebResponseText(
+  res: globalThis.Response,
+  maxBytes = MAX_WEB_FETCH_BYTES
+): Promise<string> {
+  const declaredLength = Number(res.headers.get("content-length") || "0");
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+    await res.body?.cancel?.().catch(() => {});
+    throw new Error(`Response exceeded maximum allowed size (${maxBytes} bytes)`);
+  }
+
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let totalBytes = 0;
+    let rawText = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            throw new Error(`Response stream exceeded maximum allowed size (${maxBytes} bytes)`);
+          }
+          rawText += decoder.decode(value, { stream: true });
+        }
+      }
+      rawText += decoder.decode();
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+    return rawText;
+  }
+
+  const rawText = await res.text();
+  if (Buffer.byteLength(rawText, "utf8") > maxBytes) {
+    throw new Error(`Response exceeded maximum allowed size (${maxBytes} bytes)`);
+  }
+  return rawText;
+}
+
+async function performSafeWebFetch(
+  rawUrl: string,
+  externalSignal?: AbortSignal
+): Promise<
+  | {
+      ok: true;
+      finalUrl: string;
+      status: number;
+      contentType: string;
+      headers: Record<string, string>;
+      rawText: string;
+    }
+  | { ok: false; statusCode: number; error: string }
+> {
+  const initialCheck = validateMcpHttpUrl(rawUrl, { allowLocalhost: false });
+  if (!initialCheck.valid || !initialCheck.url) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: initialCheck.reason || "Invalid URL",
+    };
+  }
+
+  let currentUrl = initialCheck.url.toString();
+  const combinedController = new AbortController();
+  const timeoutId = setTimeout(() => combinedController.abort(), WEB_FETCH_TIMEOUT_MS);
+  const onExternalAbort = () => combinedController.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      clearTimeout(timeoutId);
+      return { ok: false, statusCode: 499, error: "Request aborted" };
+    }
+    externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
+  try {
+    for (let hop = 0; hop <= MAX_WEB_REDIRECT_HOPS; hop++) {
+      const response = await fetch(currentUrl, {
+        method: "GET",
+        redirect: "manual",
+        signal: combinedController.signal,
+        headers: {
+          "User-Agent": "Mozilla/5.0 (compatible; LMWorkspaceReader/1.0)",
+          Accept:
+            "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.9,text/plain;q=0.8,*/*;q=0.5",
+          "Accept-Language": "en-US,en;q=0.9",
+        },
+      });
+
+      if ([301, 302, 303, 307, 308].includes(response.status)) {
+        const location = response.headers.get("location") || "";
+        await response.body?.cancel?.().catch(() => {});
+        if (hop >= MAX_WEB_REDIRECT_HOPS) {
+          return {
+            ok: false,
+            statusCode: 502,
+            error: `Exceeded maximum redirects (${MAX_WEB_REDIRECT_HOPS})`,
+          };
+        }
+        const hopValidation = resolveValidatedRedirectTarget(location, currentUrl);
+        if (!hopValidation.valid || !hopValidation.nextUrl) {
+          return {
+            ok: false,
+            statusCode: 400,
+            error: hopValidation.reason || "Blocked unsafe redirect target",
+          };
+        }
+        currentUrl = hopValidation.nextUrl;
+        continue;
+      }
+
+      if (!response.ok) {
+        await response.body?.cancel?.().catch(() => {});
+        return {
+          ok: false,
+          statusCode: response.status >= 400 && response.status < 600 ? response.status : 502,
+          error: `Target server returned HTTP ${response.status}`,
+        };
+      }
+
+      const contentType = response.headers.get("content-type") || "";
+      if (!isAllowedWebContentType(contentType)) {
+        await response.body?.cancel?.().catch(() => {});
+        return {
+          ok: false,
+          statusCode: 415,
+          error: `Unsupported binary content type (${contentType || "unknown"})`,
+        };
+      }
+
+      const safeHeaders: Record<string, string> = {};
+      for (const key of ["content-type", "cache-control", "last-modified", "etag", "server"]) {
+        const val = response.headers.get(key);
+        if (val) safeHeaders[key] = val.slice(0, 512);
+      }
+
+      const rawText = await readBoundedWebResponseText(response, MAX_WEB_FETCH_BYTES);
+      return {
+        ok: true,
+        finalUrl: currentUrl,
+        status: response.status,
+        contentType,
+        headers: safeHeaders,
+        rawText,
+      };
+    }
+
+    return { ok: false, statusCode: 502, error: "Too many redirects" };
+  } catch (err: any) {
+    if (combinedController.signal.aborted) {
+      return {
+        ok: false,
+        statusCode: externalSignal?.aborted ? 499 : 504,
+        error: externalSignal?.aborted ? "Request aborted" : "Web request timed out after 12s",
+      };
+    }
+    return {
+      ok: false,
+      statusCode: 502,
+      error: err?.message || "Failed to retrieve target URL",
+    };
+  } finally {
+    clearTimeout(timeoutId);
+    externalSignal?.removeEventListener("abort", onExternalAbort);
+  }
+}
+
+app.post("/api/web/fetch", enforceApiRateLimit(mcpRateLimiter), async (req, res) => {
+  const rawUrl = typeof req.body?.url === "string" ? req.body.url.trim() : "";
+  if (!rawUrl) {
+    return res.status(400).json({ ok: false, error: "Missing required URL" });
+  }
+  const abortController = new AbortController();
+  const handleClose = () => {
+    if (!res.writableEnded) {
+      abortController.abort();
+    }
+  };
+  res.on("close", handleClose);
+
+  try {
+    const outcome = await performSafeWebFetch(rawUrl, abortController.signal);
+    if ("error" in outcome) {
+      return res.status(outcome.statusCode).json({
+        ok: false,
+        url: rawUrl,
+        error: outcome.error,
+      });
+    }
+
+    const extracted = extractWebDocumentFromHtml(
+      outcome.rawText,
+      outcome.finalUrl,
+      outcome.contentType
+    );
+
+    return res.json({
+      ok: true,
+      url: rawUrl,
+      finalUrl: outcome.finalUrl,
+      status: outcome.status,
+      contentType: outcome.contentType,
+      headers: outcome.headers,
+      title: extracted.title,
+      text: extracted.text,
+      markdown: extracted.markdown,
+      links: extracted.links,
+      rawExcerpt: outcome.rawText.slice(0, 64_000),
+    });
+  } finally {
+    res.off("close", handleClose);
+  }
+});
+
+app.post("/api/web/search", enforceApiRateLimit(mcpRateLimiter), async (req, res) => {
+  const query = typeof req.body?.query === "string" ? req.body.query.trim() : "";
+  if (!query) {
+    return res.status(400).json({ ok: false, error: "Missing search query" });
+  }
+  const maxResults =
+    typeof req.body?.maxResults === "number" && Number.isFinite(req.body.maxResults)
+      ? Math.max(1, Math.min(20, Math.trunc(req.body.maxResults)))
+      : 12;
+
+  const abortController = new AbortController();
+  const handleClose = () => {
+    if (!res.writableEnded) {
+      abortController.abort();
+    }
+  };
+  res.on("close", handleClose);
+
+  try {
+    const searchUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query.slice(0, 500))}`;
+    const outcome = await performSafeWebFetch(searchUrl, abortController.signal);
+    if ("error" in outcome) {
+      return res.status(outcome.statusCode).json({
+        ok: false,
+        query,
+        results: [],
+        error: outcome.error,
+      });
+    }
+
+    const results = parseDuckDuckGoHtmlResults(outcome.rawText, maxResults);
+    return res.json({
+      ok: true,
+      query,
+      results,
+    });
+  } finally {
+    res.off("close", handleClose);
+  }
 });
 
 // 4. Multi-Path WebSocket Infrastructure: Gemini Live API + Real-Time Collab Sync Relay

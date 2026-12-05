@@ -8,7 +8,8 @@
  * - Scoped JavaScript/Node runner (`node -v`, `node -e`, `node <file.js>`, `npm run <script>`)
  */
 
-import { hasUnsafeRegexQuantifiers } from "./serverSecurity";
+import { hasUnsafeRegexQuantifiers, validateMcpHttpUrl } from "./serverSecurity";
+import { readBoundedResponseText } from "./utils";
 import {
   getWorkspaceVfsNodes,
   saveWorkspaceVfsNodes,
@@ -36,6 +37,10 @@ export interface PythonExecutorFn {
     stderr: string;
     result: any;
   }>;
+}
+
+export interface ShellExecutionOptions {
+  fetchFn?: typeof fetch;
 }
 
 const LEGACY_VFS_STORAGE_KEY = "uaw_wasm_shell_vfs_v1";
@@ -608,8 +613,20 @@ export class VirtualShellEngine {
         "pip",
         "node",
         "npm",
+        "curl",
       ];
       return builtins.filter((b) => b.startsWith(last)).sort();
+    }
+
+    const slashIdx = last.lastIndexOf("/");
+    if (slashIdx !== -1) {
+      const dirPrefix = last.slice(0, slashIdx) || "/";
+      const namePrefix = last.slice(slashIdx + 1);
+      const entries = this.listDirEntries(dirPrefix);
+      const normalizedPrefix = dirPrefix === "/" ? "/" : `${dirPrefix}/`;
+      return entries
+        .map((e) => `${normalizedPrefix}${e.isDirectory ? `${e.name}/` : e.name}`)
+        .filter((full) => full.slice(normalizedPrefix.length).startsWith(namePrefix));
     }
 
     const entries = this.listDirEntries(".");
@@ -624,7 +641,8 @@ export class VirtualShellEngine {
 
   public async execute(
     rawCommand: string,
-    pythonRunner?: PythonExecutorFn
+    pythonRunner?: PythonExecutorFn,
+    options?: ShellExecutionOptions
   ): Promise<ShellExecutionOutput> {
     await this.ensureHydrated();
     const trimmed = rawCommand.trim();
@@ -668,7 +686,7 @@ export class VirtualShellEngine {
       if (group.op === "&&" && lastExitCode !== 0) {
         continue;
       }
-      const res = await this.executePipeline(group.tokens, pythonRunner);
+      const res = await this.executePipeline(group.tokens, pythonRunner, options);
       if (res.stdout) combinedStdout += res.stdout;
       if (res.stderr) combinedStderr += res.stderr;
       lastExitCode = res.exitCode;
@@ -688,7 +706,8 @@ export class VirtualShellEngine {
 
   private async executePipeline(
     tokens: string[],
-    pythonRunner?: PythonExecutorFn
+    pythonRunner?: PythonExecutorFn,
+    options?: ShellExecutionOptions
   ): Promise<ShellExecutionOutput> {
     // Check output redirection (`>` or `>>`) at the tail
     let redirectMode: ">" | ">>" | null = null;
@@ -724,7 +743,7 @@ export class VirtualShellEngine {
     };
 
     for (const st of stages) {
-      lastOut = await this.executeSingleCommand(st, stdinText, pythonRunner);
+      lastOut = await this.executeSingleCommand(st, stdinText, pythonRunner, options);
       stdinText = lastOut.stdout;
       if (lastOut.exitCode !== 0 && !lastOut.stdout) {
         break;
@@ -744,7 +763,8 @@ export class VirtualShellEngine {
   private async executeSingleCommand(
     rawArgs: string[],
     stdinText: string,
-    pythonRunner?: PythonExecutorFn
+    pythonRunner?: PythonExecutorFn,
+    options?: ShellExecutionOptions
   ): Promise<ShellExecutionOutput> {
     const args = rawArgs.map((a) => this.expandEnvVars(a));
     const cmd = args[0] || "";
@@ -770,6 +790,7 @@ export class VirtualShellEngine {
             "\x1b[36mwasmsh — Browser POSIX Shell + Pyodide Python Sandbox\x1b[0m",
             "  \x1b[33mpython3\x1b[0m [file.py | -c code]   Run Python in Pyodide WASM (or type 'python' for REPL)",
             "  \x1b[33mnode\x1b[0m [file.js | -e code | -v]   Run JavaScript / inspect package.json scripts",
+            "  \x1b[33mcurl\x1b[0m [-s] [-i] [-L] [-o f] url Fetch public HTTP(S) URLs via safe backend proxy",
             "  \x1b[33mls\x1b[0m [-la] [path]                List virtual directory contents",
             "  \x1b[33mcd\x1b[0m [dir]                       Change directory",
             "  \x1b[33mpwd\x1b[0m                            Print working directory",
@@ -847,6 +868,7 @@ export class VirtualShellEngine {
           "head",
           "tail",
           "find",
+          "curl",
         ]);
         return known.has(target)
           ? ok(`/usr/bin/${target}\n`)
@@ -1185,6 +1207,119 @@ export class VirtualShellEngine {
           }
         }
         return ok("Usage: npm -v | npm start | npm test | npm run <script>\n");
+      }
+
+      case "curl": {
+        let silent = false;
+        let includeHeaders = false;
+        let outFile: string | null = null;
+        let rawTargetUrl = "";
+
+        for (let i = 0; i < rest.length; i++) {
+          const arg = rest[i];
+          if (arg === "-s" || arg === "--silent") {
+            silent = true;
+          } else if (arg === "-i" || arg === "--include") {
+            includeHeaders = true;
+          } else if (arg === "-L" || arg === "--location") {
+            // Backend /api/web/fetch already follows validated HTTP redirects (max 3 hops)
+          } else if (arg === "-o" || arg === "--output") {
+            if (!rest[i + 1]) {
+              return err("curl: option -o requires a filename argument", 2);
+            }
+            outFile = rest[++i];
+          } else if (arg.startsWith("-") && arg.length > 1 && !arg.startsWith("--")) {
+            for (const ch of arg.slice(1)) {
+              if (ch === "s") silent = true;
+              else if (ch === "i") includeHeaders = true;
+              else if (ch === "L") {
+                // accepted
+              } else if (ch === "o") {
+                if (!rest[i + 1]) {
+                  return err("curl: option -o requires a filename argument", 2);
+                }
+                outFile = rest[++i];
+              }
+            }
+          } else if (!arg.startsWith("-") && !rawTargetUrl) {
+            rawTargetUrl = arg;
+          }
+        }
+
+        if (!rawTargetUrl) {
+          return err("Usage: curl [-s] [-i] [-L] [-o <file>] <https://url>");
+        }
+
+        const normalizedUrl = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawTargetUrl)
+          ? rawTargetUrl
+          : `https://${rawTargetUrl}`;
+        const urlCheck = validateMcpHttpUrl(normalizedUrl, { allowLocalhost: false });
+        if (!urlCheck.valid || !urlCheck.url) {
+          return err(`curl: (3) ${urlCheck.reason || "Blocked or invalid URL"}`, 3);
+        }
+
+        const doFetch = options?.fetchFn ?? globalThis.fetch;
+        if (typeof doFetch !== "function") {
+          return err("curl: fetch runtime is unavailable", 1);
+        }
+
+        try {
+          const timeoutSignal =
+            typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+              ? AbortSignal.timeout(15000)
+              : undefined;
+          const response = await doFetch("/api/web/fetch", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url: urlCheck.url.toString() }),
+            signal: timeoutSignal,
+          });
+          const rawJson = await readBoundedResponseText(response, 2 * 1024 * 1024);
+          let payload: any = null;
+          try {
+            payload = JSON.parse(rawJson);
+          } catch {
+            return err(`curl: invalid proxy response (HTTP ${response.status})`, 22);
+          }
+
+          if (!response.ok || !payload || payload.ok === false) {
+            return err(
+              `curl: (22) ${payload?.error || `HTTP request failed (${response.status})`}`,
+              22
+            );
+          }
+
+          const bodyContent =
+            typeof payload.rawExcerpt === "string" && payload.rawExcerpt.length > 0
+              ? payload.rawExcerpt
+              : typeof payload.text === "string"
+                ? payload.text
+                : "";
+
+          let fullOutput = "";
+          if (includeHeaders) {
+            const headerEntries =
+              payload.headers && typeof payload.headers === "object"
+                ? Object.entries(payload.headers as Record<string, string>)
+                    .map(([k, v]) => `${k}: ${v}`)
+                    .join("\n")
+                : "";
+            fullOutput += `HTTP/1.1 ${payload.status ?? 200} OK\n${headerEntries ? headerEntries + "\n" : ""}\n`;
+          }
+          fullOutput += bodyContent;
+          if (fullOutput && !fullOutput.endsWith("\n")) {
+            fullOutput += "\n";
+          }
+
+          if (outFile) {
+            this.writeFile(outFile, fullOutput);
+            return ok(silent ? "" : `Saved ${fullOutput.length} bytes to ${outFile}\n`);
+          }
+
+          return ok(fullOutput);
+        } catch (fetchErr: any) {
+          return err(`curl: ${fetchErr?.message || "Request failed"}`, 7);
+        }
       }
 
       default:

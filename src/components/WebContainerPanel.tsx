@@ -14,14 +14,12 @@ import {
   Plus,
   X,
   Globe,
-  ExternalLink,
   ChevronDown,
   Trash2,
   Loader2,
   Check,
   Code2,
   Sparkles,
-  Command as CommandIcon,
   FileText,
   Send,
   RefreshCw,
@@ -51,7 +49,6 @@ import {
   getWebContainer,
   isWebContainerSupported,
   setWebContainerFallback,
-  isWebContainerFallbackActive,
   listVirtualFiles,
   readVirtualFile,
   writeVirtualFile,
@@ -83,10 +80,10 @@ interface ActiveSessionRef {
 const COMMON_PRESET_COMMANDS = [
   { label: 'ls -la', cmd: 'ls -la' },
   { label: 'python3 main.py', cmd: 'python3 main.py' },
-  { label: 'cat README.md', cmd: 'cat README.md' },
   { label: 'node index.js', cmd: 'node index.js' },
+  { label: 'cat README.md', cmd: 'cat README.md' },
+  { label: 'curl', cmd: 'curl https://example.com' },
   { label: 'pip list', cmd: 'pip list' },
-  { label: 'clear', cmd: 'clear' },
 ];
 
 export const WebContainerPanel = ({
@@ -106,13 +103,21 @@ export const WebContainerPanel = ({
   onSwitchToPython?: () => void;
   onSendToChat?: (text: string) => void;
 }) => {
-  // Sandbox State
-  const [booting, setBooting] = useState(true);
-  const [isReady, setIsReady] = useState(false);
+  // Instant wasmsh + Pyodide State (WebContainer is opt-in only when cross-origin isolated)
+  const [booting, setBooting] = useState(false);
+  const [isReady, setIsReady] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [isVirtualMode, setIsVirtualMode] = useState(false);
+  const [isVirtualMode, setIsVirtualMode] = useState(true);
   const [serverUrl, setServerUrl] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'terminal' | 'files'>('terminal');
+  const webContainerAvailable = isWebContainerSupported();
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const onOpenPreviewRef = useRef(onOpenPreview);
   onOpenPreviewRef.current = onOpenPreview;
   const onServerReadyRef = useRef(onServerReady);
@@ -638,69 +643,59 @@ export const WebContainerPanel = ({
     setIsReady(true);
   }, []);
 
-  // Boot WebContainer on mount with bounded timeout fallback to wasmsh
-  useEffect(() => {
-    let mounted = true;
-
-    async function boot() {
-      if (!isWebContainerSupported()) {
-        if (mounted) {
-          setIsVirtualMode(true);
-          setBooting(false);
-          setIsReady(true);
-        }
-        return;
-      }
-
-      try {
-        const webcontainer = await getWebContainer(3500);
-        if (!mounted || isWebContainerFallbackActive()) return;
-        webcontainerRef.current = webcontainer;
-
-        webcontainer.on('server-ready', (_port, url) => {
-          if (mounted) {
-            setServerUrl(url);
-            onServerReadyRef.current?.(url);
-            if (onOpenPreviewRef.current) {
-              onOpenPreviewRef.current(url);
-            } else {
-              window.dispatchEvent(
-                new CustomEvent('workspace-navigate-browser', { detail: { query: url } })
-              );
-            }
-            toast.info(`Server ready at ${url}`, {
-              description: 'Opened in Lab Web Browser.',
-            });
-          }
-        });
-
-        setIsVirtualMode(false);
-        setTabs((prev) =>
-          prev.map((t) =>
-            t.id === 'tab-shell-1' && t.name === 'wasmsh'
-              ? { ...t, name: 'jsh', command: 'jsh' }
-              : t
-          )
-        );
-        setBooting(false);
-        setIsReady(true);
-      } catch (e: any) {
-        if (mounted) {
-          setError(e?.message || 'Failed to initialize WebContainer');
-          setWebContainerFallback(true);
-          webcontainerRef.current = null;
-          setIsVirtualMode(true);
-          setBooting(false);
-          setIsReady(true);
-        }
-      }
+  // Explicit opt-in upgrade to StackBlitz WebContainer (only when crossOriginIsolated === true)
+  const handleEnableWebContainer = useCallback(async () => {
+    if (!isWebContainerSupported()) {
+      toast.info('Isolated WebContainer requires Cross-Origin Isolation headers.');
+      return;
     }
+    setWebContainerFallback(false);
+    setBooting(true);
+    setError(null);
 
-    boot();
+    try {
+      const webcontainer = await getWebContainer(5000);
+      if (!mountedRef.current) return;
+      webcontainerRef.current = webcontainer;
 
-    return () => {
-      mounted = false;
-    };
+      webcontainer.on('server-ready', (_port, url) => {
+        if (mountedRef.current) {
+          setServerUrl(url);
+          onServerReadyRef.current?.(url);
+          if (onOpenPreviewRef.current) {
+            onOpenPreviewRef.current(url);
+          } else {
+            window.dispatchEvent(
+              new CustomEvent('workspace-navigate-browser', { detail: { query: url } })
+            );
+          }
+          toast.info(`Server ready at ${url}`, {
+            description: 'Opened in Lab Web Reader.',
+          });
+        }
+      });
+
+      setIsVirtualMode(false);
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === 'tab-shell-1' && t.name === 'wasmsh'
+            ? { ...t, name: 'jsh', command: 'jsh' }
+            : t
+        )
+      );
+      setBooting(false);
+      setIsReady(true);
+      toast.success('Upgraded session to isolated WebContainer runtime.');
+    } catch (e: any) {
+      if (!mountedRef.current) return;
+      setError(e?.message || 'Failed to initialize WebContainer');
+      setWebContainerFallback(true);
+      webcontainerRef.current = null;
+      setIsVirtualMode(true);
+      setBooting(false);
+      setIsReady(true);
+      toast.error(e?.message || 'WebContainer unavailable; continuing in wasmsh.');
+    }
   }, []);
 
   // When active tab, visibility, or container mounts, initialize or fit + repaint terminal
@@ -996,114 +991,111 @@ Please analyze the root cause of this error, determine why it failed, and provid
     <div className="@container flex flex-col h-full bg-zinc-950 text-white rounded-xl overflow-hidden border border-zinc-800 shadow-md min-w-0">
       {/* Top Header & Tab Bar */}
       <div className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 border-b border-zinc-800/80 bg-zinc-900/90 select-none min-w-0">
-        {/* Left: Tab list with status pills */}
-        <div className="flex items-center gap-1 overflow-x-auto no-scrollbar py-0.5 min-w-0 flex-1">
-          <div className="flex items-center gap-1 min-w-0">
-            {tabs.map((tab) => {
-              const isActive = tab.id === activeTabId;
-              return (
-                <div
-                  key={tab.id}
-                  onClick={() => setActiveTabId(tab.id)}
-                  className={`group flex items-center gap-1.5 px-2 py-1 text-xs font-mono rounded-md border transition-all cursor-pointer shrink-0 ${
-                    isActive
-                      ? 'bg-zinc-800 text-zinc-100 border-zinc-700 shadow-xs'
-                      : 'bg-zinc-900/60 text-zinc-400 border-transparent hover:text-zinc-200 hover:bg-zinc-800/50'
+        {/* Left: Tab list */}
+        <div className="flex flex-wrap items-center gap-1 py-0.5 min-w-0">
+          {tabs.map((tab) => {
+            const isActive = tab.id === activeTabId;
+            return (
+              <div
+                key={tab.id}
+                onClick={() => setActiveTabId(tab.id)}
+                className={`group flex items-center gap-1.5 px-2 py-1 text-xs font-mono rounded-md border transition-all cursor-pointer shrink-0 ${
+                  isActive
+                    ? 'bg-zinc-800 text-zinc-100 border-zinc-700 shadow-xs'
+                    : 'bg-zinc-900/60 text-zinc-400 border-transparent hover:text-zinc-200 hover:bg-zinc-800/50'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    tab.status === 'running'
+                      ? 'bg-emerald-400'
+                      : tab.status === 'error'
+                      ? 'bg-rose-500'
+                      : 'bg-zinc-500'
                   }`}
-                >
-                  {/* Status Indicator Dot */}
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                      tab.status === 'running'
-                        ? 'bg-emerald-400 animate-pulse'
-                        : tab.status === 'error'
-                        ? 'bg-rose-500'
-                        : 'bg-zinc-500'
-                    }`}
-                  />
-                  <span className="truncate max-w-[92px] @[420px]:max-w-[120px]">{tab.name}</span>
+                />
+                <span className="truncate max-w-[92px] @[420px]:max-w-[120px]">{tab.name}</span>
 
-                  {tabs.length > 1 && (
-                    <button
-                      type="button"
-                      onClick={(e) => handleCloseTab(tab.id, e)}
-                      aria-label={`Close terminal tab ${tab.name}`}
-                      className="opacity-70 @[420px]:opacity-0 group-hover:opacity-100 hover:text-rose-400 p-0.5 rounded transition-opacity"
-                    >
-                      <X className="w-3 h-3" />
-                    </button>
-                  )}
-                </div>
-              );
-            })}
-
-            {/* Add Tab Dropdown */}
-            <DropdownMenu>
-              <DropdownMenuTrigger
-                render={
+                {tabs.length > 1 && (
                   <button
                     type="button"
-                    aria-label="Open new sandbox tab menu"
-                    className="flex items-center justify-center p-1 text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 rounded-md transition-colors cursor-pointer shrink-0"
+                    onClick={(e) => handleCloseTab(tab.id, e)}
+                    aria-label={`Close terminal tab ${tab.name}`}
+                    className="opacity-70 @[420px]:opacity-0 group-hover:opacity-100 hover:text-rose-400 p-0.5 rounded transition-opacity"
                   >
-                    <Plus className="w-3.5 h-3.5" />
+                    <X className="w-3 h-3" />
                   </button>
-                }
-              />
-              <DropdownMenuContent align="start" className="w-48 bg-zinc-900 border-zinc-800 text-zinc-200">
-                <DropdownMenuGroup>
-                  <DropdownMenuLabel className="text-[11px] font-medium text-zinc-300">
-                    New Sandbox Session
-                  </DropdownMenuLabel>
-                </DropdownMenuGroup>
-                <DropdownMenuItem
-                  onClick={() => handleAddTab('shell')}
-                  className="cursor-pointer text-xs flex items-center gap-2 focus:bg-zinc-800 focus:text-white"
+                )}
+              </div>
+            );
+          })}
+
+          {/* Add Tab Dropdown */}
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              render={
+                <button
+                  type="button"
+                  aria-label="Open new shell tab menu"
+                  className="flex items-center justify-center p-1 text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 rounded-md transition-colors cursor-pointer shrink-0"
                 >
-                  <TermIcon className="w-3.5 h-3.5 text-emerald-400" />
-                  {isVirtualMode ? 'POSIX Shell (wasmsh)' : 'Shell (jsh)'}
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  onClick={() => handleAddTab('custom', 'python3')}
-                  className="cursor-pointer text-xs flex items-center gap-2 focus:bg-zinc-800 focus:text-white"
-                >
-                  <Sparkles className="w-3.5 h-3.5 text-sky-400" />
-                  Python 3.11 (Pyodide)
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  onClick={() => handleAddTab('node')}
-                  className="cursor-pointer text-xs flex items-center gap-2 focus:bg-zinc-800 focus:text-white"
-                >
-                  <Code2 className="w-3.5 h-3.5 text-amber-400" />
-                  Node.js REPL
-                </DropdownMenuItem>
-                <DropdownMenuSeparator className="bg-zinc-800" />
-                <DropdownMenuItem
-                  onClick={() => handleAddTab('custom', 'npm test')}
-                  className="cursor-pointer text-xs flex items-center gap-2 focus:bg-zinc-800 focus:text-white"
-                >
-                  <Play className="w-3.5 h-3.5 text-emerald-400" />
-                  npm test
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  onClick={() => handleAddTab('custom', 'npm start')}
-                  className="cursor-pointer text-xs flex items-center gap-2 focus:bg-zinc-800 focus:text-white"
-                >
-                  <Play className="w-3.5 h-3.5 text-sky-400" />
-                  npm start
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </div>
+                  <Plus className="w-3.5 h-3.5" />
+                </button>
+              }
+            />
+            <DropdownMenuContent align="start" className="w-48 bg-zinc-900 border-zinc-800 text-zinc-200">
+              <DropdownMenuGroup>
+                <DropdownMenuLabel className="text-[11px] font-medium text-zinc-300">
+                  New Shell Session
+                </DropdownMenuLabel>
+              </DropdownMenuGroup>
+              <DropdownMenuItem
+                onClick={() => handleAddTab('shell')}
+                className="cursor-pointer text-xs flex items-center gap-2 focus:bg-zinc-800 focus:text-white"
+              >
+                <TermIcon className="w-3.5 h-3.5 text-emerald-400" />
+                {isVirtualMode ? 'POSIX Shell (wasmsh)' : 'Shell (jsh)'}
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                onClick={() => handleAddTab('custom', 'python3')}
+                className="cursor-pointer text-xs flex items-center gap-2 focus:bg-zinc-800 focus:text-white"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-sky-400" />
+                Python 3.11 (Pyodide)
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                onClick={() => handleAddTab('node')}
+                className="cursor-pointer text-xs flex items-center gap-2 focus:bg-zinc-800 focus:text-white"
+              >
+                <Code2 className="w-3.5 h-3.5 text-amber-400" />
+                Node.js REPL
+              </DropdownMenuItem>
+              <DropdownMenuSeparator className="bg-zinc-800" />
+              <DropdownMenuItem
+                onClick={() => handleAddTab('custom', 'npm test')}
+                className="cursor-pointer text-xs flex items-center gap-2 focus:bg-zinc-800 focus:text-white"
+              >
+                <Play className="w-3.5 h-3.5 text-emerald-400" />
+                npm test
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                onClick={() => handleAddTab('custom', 'npm start')}
+                className="cursor-pointer text-xs flex items-center gap-2 focus:bg-zinc-800 focus:text-white"
+              >
+                <Play className="w-3.5 h-3.5 text-sky-400" />
+                npm start
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
         </div>
 
-        {/* Right: Runtime info & Global view switcher */}
-        <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+        {/* Right: View switcher & runtime badge */}
+        <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
           <div className="flex bg-zinc-950 p-0.5 rounded-md border border-zinc-800">
             <button
               type="button"
               onClick={() => setViewMode('terminal')}
-              className={`flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
+              className={`flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
                 viewMode === 'terminal' ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
@@ -1115,7 +1107,7 @@ Please analyze the root cause of this error, determine why it failed, and provid
                 setViewMode('files');
                 loadWorkspaceFiles();
               }}
-              className={`flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
+              className={`flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
                 viewMode === 'files' ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
@@ -1127,9 +1119,8 @@ Please analyze the root cause of this error, determine why it failed, and provid
             <button
               type="button"
               onClick={handleOpenLiveServerPreview}
-              aria-label="Open server preview in Web Browser tab"
+              aria-label="Open server preview in Web Reader tab"
               className="flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded-md border border-sky-500/30 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20 transition-colors cursor-pointer whitespace-nowrap"
-              title={`Open ${serverUrl} in Web Browser`}
             >
               <Globe className="w-3 h-3 text-sky-400 shrink-0" />
               <span>Open Preview</span>
@@ -1141,9 +1132,20 @@ Please analyze the root cause of this error, determine why it failed, and provid
               <Loader2 className="w-3 h-3 animate-spin text-primary" /> Booting...
             </span>
           ) : isVirtualMode ? (
-            <span className="text-[11px] text-sky-300 bg-sky-500/10 px-1.5 py-0.5 rounded-md border border-sky-500/20 font-mono whitespace-nowrap">
-              wasmsh<span className="hidden @[440px]:inline"> + Pyodide</span>
-            </span>
+            <div className="flex items-center gap-1">
+              <span className="text-[11px] text-sky-300 bg-sky-500/10 px-1.5 py-0.5 rounded-md border border-sky-500/20 font-mono whitespace-nowrap">
+                wasmsh<span className="hidden @[440px]:inline"> + Pyodide</span>
+              </span>
+              {webContainerAvailable && (
+                <button
+                  type="button"
+                  onClick={() => void handleEnableWebContainer()}
+                  className="text-[11px] text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/20 px-1.5 py-0.5 rounded-md border border-emerald-500/25 font-sans whitespace-nowrap cursor-pointer transition-colors"
+                >
+                  WebContainer
+                </button>
+              )}
+            </div>
           ) : (
             <span className="text-[11px] text-emerald-400/90 bg-emerald-500/10 px-1.5 py-0.5 rounded-md border border-emerald-500/20 font-mono whitespace-nowrap">
               WebContainer<span className="hidden @[440px]:inline"> Isolated</span>
@@ -1152,30 +1154,25 @@ Please analyze the root cause of this error, determine why it failed, and provid
         </div>
       </div>
 
-      {/* Process Control & Hardening Toolbar */}
+      {/* Wrapped Presets & Process Controls Toolbar (zero 350px clipping) */}
       <div className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 bg-zinc-900/60 border-b border-zinc-800 text-xs shrink-0 min-w-0">
-        {/* Left: Quick preset command chips */}
-        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5 min-w-0 flex-1">
-          <span className="text-[11px] font-medium text-zinc-400 flex items-center gap-1 shrink-0">
-            <CommandIcon className="w-3 h-3" />
-            <span className="hidden @[460px]:inline">Presets:</span>
-          </span>
+        {/* Left: Wrapping preset command chips */}
+        <div className="flex flex-wrap items-center gap-1 min-w-0">
           {COMMON_PRESET_COMMANDS.map((p) => (
             <button
               key={p.label}
               type="button"
               onClick={() => handleRunPresetCommand(p.cmd)}
-              className="px-2 py-0.5 text-[11px] font-mono rounded bg-zinc-800/80 hover:bg-zinc-700 text-zinc-300 hover:text-white transition-colors cursor-pointer border border-zinc-700/50 whitespace-nowrap shrink-0"
+              className="px-1.5 py-0.5 text-[11px] font-mono rounded bg-zinc-800/80 hover:bg-zinc-700 text-zinc-300 hover:text-white transition-colors cursor-pointer border border-zinc-700/50 whitespace-nowrap shrink-0"
             >
               {p.label}
             </button>
           ))}
         </div>
 
-        {/* Right: Action buttons (Interrupt, Clear, Restart, Self-Heal, Export) */}
-        <div className="flex items-center gap-1 shrink-0 ml-auto">
+        {/* Right: Process actions (Icon tooltips ONLY on icon-only controls) */}
+        <div className="flex flex-wrap items-center gap-1 min-w-0">
           <TooltipProvider delay={200}>
-            {/* SIGINT / Interrupt */}
             <Tooltip>
               <TooltipTrigger
                 render={
@@ -1183,20 +1180,17 @@ Please analyze the root cause of this error, determine why it failed, and provid
                     type="button"
                     aria-label="Interrupt active process (Ctrl+C)"
                     onClick={handleInterrupt}
-                    className="flex items-center gap-1 px-1.5 py-1 text-[11px] font-medium text-rose-400 hover:text-rose-300 hover:bg-rose-500/10 rounded transition-colors cursor-pointer whitespace-nowrap"
+                    className="h-6 w-6 inline-flex items-center justify-center text-rose-400 hover:text-rose-300 hover:bg-rose-500/10 rounded transition-colors cursor-pointer shrink-0"
                   >
-                    <Square className="w-3 h-3 fill-rose-500/30 shrink-0" />
-                    <span className="hidden @[460px]:inline">Interrupt (Ctrl+C)</span>
-                    <span className="inline @[460px]:hidden">Stop</span>
+                    <Square className="w-3 h-3 fill-rose-500/30" />
                   </button>
                 }
               />
               <TooltipContent side="bottom" className="text-xs bg-zinc-900 border-zinc-800 text-zinc-200">
-                Send SIGINT signal to terminate active process
+                Interrupt Process (Ctrl+C)
               </TooltipContent>
             </Tooltip>
 
-            {/* Clear Screen */}
             <Tooltip>
               <TooltipTrigger
                 render={
@@ -1204,18 +1198,17 @@ Please analyze the root cause of this error, determine why it failed, and provid
                     type="button"
                     aria-label="Clear terminal screen"
                     onClick={handleClearTerminal}
-                    className="p-1 text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800 rounded transition-colors cursor-pointer shrink-0"
+                    className="h-6 w-6 inline-flex items-center justify-center text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800 rounded transition-colors cursor-pointer shrink-0"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
                 }
               />
               <TooltipContent side="bottom" className="text-xs bg-zinc-900 border-zinc-800 text-zinc-200">
-                Clear Terminal Screen (Ctrl+L)
+                Clear Screen (Ctrl+L)
               </TooltipContent>
             </Tooltip>
 
-            {/* Restart Session */}
             <Tooltip>
               <TooltipTrigger
                 render={
@@ -1223,100 +1216,67 @@ Please analyze the root cause of this error, determine why it failed, and provid
                     type="button"
                     aria-label="Restart current terminal session"
                     onClick={handleRestartSession}
-                    className="p-1 text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800 rounded transition-colors cursor-pointer shrink-0"
+                    className="h-6 w-6 inline-flex items-center justify-center text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800 rounded transition-colors cursor-pointer shrink-0"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
                   </button>
                 }
               />
               <TooltipContent side="bottom" className="text-xs bg-zinc-900 border-zinc-800 text-zinc-200">
-                Restart Current Session
+                Restart Session
               </TooltipContent>
             </Tooltip>
-
-            {/* Self-Heal with AI */}
-            {onSendToChat && (
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <button
-                      type="button"
-                      aria-label="Self-Heal with AI"
-                      onClick={handleSelfHeal}
-                      className={`flex items-center gap-1 px-1.5 py-1 text-[11px] font-medium rounded transition-all cursor-pointer whitespace-nowrap ${
-                        activeTab.status === 'error' || (activeTab.exitCode !== 0 && activeTab.exitCode != null)
-                          ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40 hover:bg-amber-500/30'
-                          : 'text-zinc-300 hover:text-white hover:bg-zinc-800'
-                      }`}
-                    >
-                      <Sparkles className="w-3 h-3 text-amber-400 shrink-0" />
-                      <span>Self-Heal</span>
-                    </button>
-                  }
-                />
-                <TooltipContent side="bottom" className="text-xs bg-zinc-900 border-zinc-800 text-zinc-200">
-                  Send terminal logs to AI to diagnose root cause and suggest fixes
-                </TooltipContent>
-              </Tooltip>
-            )}
-
-            {/* Export Logs Dropdown */}
-            <DropdownMenu>
-              <DropdownMenuTrigger
-                render={
-                  <button
-                    type="button"
-                    aria-label="Export terminal logs"
-                    className="flex items-center gap-1 px-1.5 py-1 text-[11px] font-medium text-zinc-300 hover:text-white hover:bg-zinc-800 rounded transition-colors cursor-pointer whitespace-nowrap"
-                  >
-                    <Download className="w-3 h-3 text-sky-400 shrink-0" />
-                    <span className="hidden @[340px]:inline">Export</span>
-                    <ChevronDown className="w-2.5 h-2.5 text-zinc-500 shrink-0" />
-                  </button>
-                }
-              />
-              <DropdownMenuContent align="end" className="w-48 bg-zinc-900 border-zinc-800 text-zinc-200">
-                <DropdownMenuItem
-                  onClick={() => handleExportLogs('copy')}
-                  className="cursor-pointer text-xs flex items-center gap-2 focus:bg-zinc-800 focus:text-white"
-                >
-                  <Copy className="w-3.5 h-3.5 text-sky-400" />
-                  Copy Terminal Logs
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  onClick={() => handleExportLogs('download')}
-                  className="cursor-pointer text-xs flex items-center gap-2 focus:bg-zinc-800 focus:text-white"
-                >
-                  <FileText className="w-3.5 h-3.5 text-emerald-400" />
-                  Download .log File
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
           </TooltipProvider>
+
+          {onSendToChat && (
+            <button
+              type="button"
+              aria-label="Self-Heal with AI"
+              onClick={handleSelfHeal}
+              className={`flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-medium rounded transition-all cursor-pointer whitespace-nowrap ${
+                activeTab.status === 'error' || (activeTab.exitCode !== 0 && activeTab.exitCode != null)
+                  ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40 hover:bg-amber-500/30'
+                  : 'text-zinc-300 hover:text-white hover:bg-zinc-800'
+              }`}
+            >
+              <Sparkles className="w-3 h-3 text-amber-400 shrink-0" />
+              <span>Self-Heal</span>
+            </button>
+          )}
+
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              render={
+                <button
+                  type="button"
+                  aria-label="Export terminal logs"
+                  className="flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-medium text-zinc-300 hover:text-white hover:bg-zinc-800 rounded transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Download className="w-3 h-3 text-sky-400 shrink-0" />
+                  <span>Export</span>
+                  <ChevronDown className="w-2.5 h-2.5 text-zinc-500 shrink-0" />
+                </button>
+              }
+            />
+            <DropdownMenuContent align="end" className="w-48 bg-zinc-900 border-zinc-800 text-zinc-200">
+              <DropdownMenuItem
+                onClick={() => handleExportLogs('copy')}
+                className="cursor-pointer text-xs flex items-center gap-2 focus:bg-zinc-800 focus:text-white"
+              >
+                <Copy className="w-3.5 h-3.5 text-sky-400" />
+                Copy Terminal Logs
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                onClick={() => handleExportLogs('download')}
+                className="cursor-pointer text-xs flex items-center gap-2 focus:bg-zinc-800 focus:text-white"
+              >
+                <FileText className="w-3.5 h-3.5 text-emerald-400" />
+                Download .log File
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
         </div>
       </div>
-
-      {/* Cross-Origin Isolated Notice when wasmsh Sandbox is Active */}
-      {isVirtualMode && (
-        <div className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 bg-zinc-900/80 border-b border-zinc-800 text-xs text-zinc-300 font-sans shrink-0 min-w-0">
-          <div className="flex items-center gap-1.5 min-w-0 flex-1">
-            <TermIcon className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-            <span className="text-[11px] leading-tight truncate">
-              <strong className="text-zinc-100 font-medium">wasmsh + Pyodide Sandbox</strong>
-              <span className="hidden @[380px]:inline"> — Click terminal and type directly.</span>
-            </span>
-          </div>
-          <a
-            href={typeof window !== 'undefined' ? window.location.href : '#'}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-[11px] font-medium text-sky-400 hover:text-sky-300 hover:underline flex items-center gap-1 shrink-0 whitespace-nowrap"
-            title="Full multi-threaded WebContainers require top-level cross-origin isolation"
-          >
-            Standalone Tab <ExternalLink className="w-2.5 h-2.5" />
-          </a>
-        </div>
-      )}
 
       {/* Main Terminal Stage */}
       <div className="relative flex-1 w-full min-h-0 bg-zinc-950 overflow-hidden">
@@ -1324,9 +1284,9 @@ Please analyze the root cause of this error, determine why it failed, and provid
           <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 p-4 text-center bg-zinc-950/95">
             <Loader2 className="w-5 h-5 animate-spin text-sky-400" />
             <div className="space-y-1">
-              <p className="text-xs font-medium text-zinc-200">Starting sandbox runtime...</p>
+              <p className="text-xs font-medium text-zinc-200">Starting WebContainer runtime...</p>
               <p className="text-[11px] text-zinc-400 max-w-[240px]">
-                Connecting isolated WebContainer or switching to instant wasmsh + Pyodide.
+                Connecting isolated Node container or switching back to instant wasmsh.
               </p>
             </div>
             <button

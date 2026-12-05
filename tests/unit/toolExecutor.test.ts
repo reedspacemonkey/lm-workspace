@@ -138,18 +138,31 @@ describe("toolExecutor", () => {
     );
     expect(clean).toBe("Hello Workspace");
 
+    const fetchFn = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          finalUrl: "https://example.com",
+          title: "Example",
+          markdown: "<html><body><h1>Docs</h1><script>bad()</script></body></html>",
+          text: "Docs",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
     const ctx = createBaseContext({
       deps: {
-        fetchFn: vi.fn().mockResolvedValue({
-          ok: true,
-          text: async () => "<html><body><h1>Docs</h1><script>bad()</script></body></html>",
-        } as any),
+        fetchFn: fetchFn as any,
       },
     });
 
     const res = await executeSingleAgentToolCall(
       { name: "read_url_content", args: { url: "https://example.com" } },
       ctx
+    );
+    expect(fetchFn).toHaveBeenCalledWith(
+      "/api/web/fetch",
+      expect.objectContaining({ method: "POST" })
     );
     expect(res.success).toBe(true);
     expect(res.content).toBe("Docs");

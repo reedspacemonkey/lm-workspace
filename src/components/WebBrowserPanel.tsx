@@ -1,9 +1,32 @@
-import { useState, useEffect, useMemo, useRef, useCallback } from "react";
-import { Globe, RefreshCw, ArrowLeft, ArrowRight, Home, Copy, FileText, Download, Check, Search, ExternalLink, Plus, Trash, MessageSquare, Bookmark } from "lucide-react";
+import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
+import ReactMarkdown from "react-markdown";
+import {
+  RefreshCw,
+  ArrowLeft,
+  ArrowRight,
+  Copy,
+  Download,
+  Check,
+  Search,
+  ExternalLink,
+  Plus,
+  X,
+  MessageSquare,
+  Bookmark,
+  ChevronDown,
+  ChevronUp,
+  Link2,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import { toast } from "sonner";
-import { isSafeHttpUrl } from "@/lib/serverSecurity";
+import { isSafeHttpUrl, sanitizeMarkdownHref } from "@/lib/serverSecurity";
 import { copyToClipboard, readBoundedResponseText } from "@/lib/utils";
 
 interface WebBrowserPanelProps {
@@ -12,19 +35,50 @@ interface WebBrowserPanelProps {
   onInsertToPrompt?: (text: string) => void;
 }
 
-const DEFAULT_BOOKMARKS = [
-  { name: "Wikipedia", url: "https://wikipedia.org", icon: "🌐" },
-  { name: "Hacker News", url: "https://news.ycombinator.com", icon: "🧡" },
-  { name: "GitHub", url: "https://github.com", icon: "💻" },
-  { name: "Dev.to", url: "https://dev.to", icon: "👩‍💻" },
-  { name: "arXiv papers", url: "https://arxiv.org", icon: "📝" },
-  { name: "DuckDuckGo", url: "https://duckduckgo.com", icon: "🦆" },
-];
+interface BookmarkItem {
+  name: string;
+  url: string;
+}
 
 interface SearchResult {
   title: string;
   url: string;
   snippet: string;
+}
+
+interface ExtractedLink {
+  label: string;
+  url: string;
+}
+
+const BOOKMARKS_STORAGE_KEY = "uaw-browser-bookmarks";
+
+const DEFAULT_BOOKMARKS: BookmarkItem[] = [
+  { name: "Wikipedia", url: "https://en.wikipedia.org" },
+  { name: "Hacker News", url: "https://news.ycombinator.com" },
+  { name: "GitHub", url: "https://github.com" },
+  { name: "arXiv", url: "https://arxiv.org" },
+  { name: "MDN Docs", url: "https://developer.mozilla.org" },
+];
+
+function isLikelyUrl(raw: string): boolean {
+  const clean = raw.trim();
+  if (!clean) return false;
+  if (/^https?:\/\//i.test(clean)) return true;
+  if (!clean.includes(" ") && /\.[a-z]{2,}(?:[/:?#]|$)/i.test(clean)) return true;
+  return false;
+}
+
+function getSearchQueryFromDdgUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.hostname.includes("duckduckgo.com") && parsed.searchParams.has("q")) {
+      return parsed.searchParams.get("q") || "";
+    }
+  } catch {
+    // ignore invalid URL
+  }
+  return null;
 }
 
 export function WebBrowserPanel({
@@ -42,29 +96,39 @@ export function WebBrowserPanel({
   const [liveFrameBlocked, setLiveFrameBlocked] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [scrapedContent, setScrapedContent] = useState<string>("");
+  const [scrapedMarkdown, setScrapedMarkdown] = useState<string>("");
   const [scrapedTitle, setScrapedTitle] = useState("");
+  const [extractedLinks, setExtractedLinks] = useState<ExtractedLink[]>([]);
+  const [showLinks, setShowLinks] = useState(false);
   const [copied, setCopied] = useState(false);
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
 
-  // Interactive Bookmarks state loaded / persisted locally
-  const [bookmarks, setBookmarks] = useState<{ name: string; url: string; icon: string }[]>(() => {
+  const [bookmarks, setBookmarks] = useState<BookmarkItem[]>(() => {
     try {
-      const stored = localStorage.getItem("uaw-browser-bookmarks");
+      const stored = localStorage.getItem(BOOKMARKS_STORAGE_KEY);
       if (stored) {
         const parsed = JSON.parse(stored);
         if (Array.isArray(parsed)) {
-          return parsed.filter((b) => b && typeof b.url === "string" && isSafeHttpUrl(b.url));
+          const valid = parsed
+            .filter((b) => b && typeof b.url === "string" && isSafeHttpUrl(b.url))
+            .map((b) => ({
+              name: typeof b.name === "string" && b.name.trim() ? b.name.trim() : b.url,
+              url: b.url,
+            }));
+          if (valid.length > 0) return valid;
         }
       }
-    } catch {}
+    } catch {
+      // ignore corrupted storage
+    }
     return DEFAULT_BOOKMARKS;
   });
 
+  const [bookmarksOpen, setBookmarksOpen] = useState(true);
   const [bookmarkSearch, setBookmarkSearch] = useState("");
   const [showAddForm, setShowAddForm] = useState(false);
   const [newBmarkName, setNewBmarkName] = useState("");
   const [newBmarkUrl, setNewBmarkUrl] = useState("");
-  const [newBmarkIcon, setNewBmarkIcon] = useState("🔗");
 
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrapeAbortRef = useRef<AbortController | null>(null);
@@ -77,143 +141,67 @@ export function WebBrowserPanel({
     };
   }, []);
 
-  const isUrl = (str: string) => {
-    const clean = str.trim();
-    if (/^https?:\/\//i.test(clean)) return true;
-    if (clean.includes(".") && !clean.includes(" ") && clean.length > 3) return true;
-    return false;
-  };
+  const persistBookmarks = useCallback((next: BookmarkItem[]) => {
+    setBookmarks(next);
+    try {
+      localStorage.setItem(BOOKMARKS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore quota errors
+    }
+  }, []);
 
-  const scrapeUrl = useCallback(async (urlToScrape: string) => {
-    if (!urlToScrape || !isSafeHttpUrl(urlToScrape)) return;
+  const runSearch = useCallback(async (query: string) => {
+    const trimmed = query.trim();
+    if (!trimmed) return;
     const seq = ++scrapeSeqRef.current;
     scrapeAbortRef.current?.abort();
     const controller = new AbortController();
     scrapeAbortRef.current = controller;
 
     setIsLoading(true);
+    setViewMode("reader");
+    setScrapedTitle(`Search: "${trimmed}"`);
+    setScrapedContent("");
+    setScrapedMarkdown("");
+    setExtractedLinks([]);
     setSearchResults([]);
-    setScrapedContent("Scraping and parsing index contents via safe reader proxy...");
-    try {
-      let text = "";
-      let isSameOrigin = false;
-      try {
-        if (typeof window !== "undefined") {
-          isSameOrigin = new URL(urlToScrape).origin === window.location.origin;
-        }
-      } catch {
-        isSameOrigin = false;
-      }
 
-      if (isSameOrigin) {
-        const res = await fetch(urlToScrape, { signal: controller.signal });
-        if (res.ok) {
-          text = await readBoundedResponseText(res, 1024 * 1024);
-        } else {
-          await res.body?.cancel?.().catch(() => {});
-          throw new Error(`Direct fetch status: ${res.status}`);
-        }
-      } else {
-        const proxyUrl = `https://api.allorigins.win/get?url=${encodeURIComponent(urlToScrape)}`;
-        const proxyRes = await fetch(proxyUrl, { signal: controller.signal });
-        if (proxyRes.ok) {
-          const rawProxy = await readBoundedResponseText(proxyRes, 2 * 1024 * 1024);
-          const json = JSON.parse(rawProxy);
-          text = typeof json?.contents === "string" ? json.contents.slice(0, 1024 * 1024) : "";
-        } else {
-          await proxyRes.body?.cancel?.().catch(() => {});
-          throw new Error("Unable to retrieve page via reader proxy.");
-        }
-      }
+    try {
+      const res = await fetch("/api/web/search", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query: trimmed, maxResults: 12 }),
+        signal: controller.signal,
+      });
+      const raw = await readBoundedResponseText(res, 2 * 1024 * 1024);
       if (controller.signal.aborted || seq !== scrapeSeqRef.current) return;
 
-      let parsedTitle = urlToScrape;
-      if (text.includes("<title")) {
-        const titleMatch = text.match(/<title[^>]*>([^<]+)<\/title>/i);
-        if (titleMatch && titleMatch[1]) {
-          parsedTitle = titleMatch[1].trim();
-        }
+      let json: any = null;
+      try {
+        json = JSON.parse(raw);
+      } catch {
+        throw new Error(`Search proxy returned invalid response (HTTP ${res.status})`);
       }
-      
-      const isSearchPage = urlToScrape.includes("duckduckgo.com/html");
-      if (isSearchPage) {
-        let decQuery = "";
-        try {
-          const match = urlToScrape.match(/\?q=([^&]+)/);
-          if (match && match[1]) {
-            decQuery = decodeURIComponent(match[1]);
-          }
-        } catch (e) {}
-        parsedTitle = `Search Results: "${decQuery || "query"}"`;
-        setScrapedTitle(parsedTitle);
-        
-        const parser = new DOMParser();
-        const doc = parser.parseFromString(text, "text/html");
-        const resultsArray: SearchResult[] = [];
-        const resultNodes = doc.querySelectorAll(".result");
-        
-        resultNodes.forEach((node) => {
-          const titleLink = node.querySelector(".result__title a");
-          const snippetEl = node.querySelector(".result__snippet");
-          if (titleLink) {
-            let href = titleLink.getAttribute("href") || "";
-            if (href.includes("uddg=")) {
-              try {
-                const parts = href.split("uddg=");
-                if (parts[1]) {
-                  const cleaned = parts[1].split("&")[0];
-                  href = decodeURIComponent(cleaned);
-                }
-              } catch (e) {}
-            }
-            if (!isSafeHttpUrl(href)) return;
-            resultsArray.push({
-              title: titleLink.textContent?.trim() || "Untitled Link",
-              url: href,
-              snippet: snippetEl?.textContent?.trim() || "No text summary available."
-            });
-          }
-        });
-        
-        setSearchResults(resultsArray);
-        setScrapedContent("");
-        if (resultsArray.length > 0) {
-          toast.success(`Found ${resultsArray.length} results!`);
-        } else {
-          toast.success("Done, but no results back. Try another search.");
-        }
-      } else {
-        setSearchResults([]);
-        setScrapedTitle(parsedTitle);
 
-        // Clean HTML
-        if (text.includes("<html") || text.includes("<body") || text.includes("<div")) {
-          const parser = new DOMParser();
-          const doc = parser.parseFromString(text, "text/html");
-          
-          // Remove style, script, header elements
-          doc.querySelectorAll("script, style, svg, header, footer, nav, iframe, link, noscript").forEach(el => el.remove());
-          
-          // Form readable string
-          text = doc.body?.innerText || doc.documentElement?.innerText || text;
-        }
+      if (!res.ok || !json || json.ok === false) {
+        throw new Error(json?.error || `Search failed (HTTP ${res.status})`);
+      }
 
-        // Compact white space
-        text = text.replace(/\s+/g, " ").trim();
-        
-        if (text.length > 0) {
-          setScrapedContent(text.substring(0, 15000));
-          toast.success("Page loaded successfully!");
-        } else {
-          setScrapedContent("No readable direct text content. Try switching to 'Live Frame' view mode on the top toolbar.");
-        }
+      const results = Array.isArray(json.results)
+        ? json.results.filter(
+            (r: any) => r && typeof r.url === "string" && isSafeHttpUrl(r.url)
+          )
+        : [];
+      setSearchResults(results);
+      if (results.length === 0) {
+        setScrapedContent(`No web results found for "${trimmed}".`);
       }
     } catch (e: any) {
       if (controller.signal.aborted || e?.name === "AbortError" || seq !== scrapeSeqRef.current) {
         return;
       }
-      setScrapedContent(`Web scrape failed: ${e.message}\n\ntips:\n- Try searching keywords directly (e.g. "React documentation")\n- Double check the target server allows scraping\n- Switch to "Live Frame" view tab to load interactive CSS & scripts`);
-      toast.error("Retrieval failed.");
+      setScrapedContent(`Search failed: ${e?.message || "Unable to complete search."}`);
+      toast.error("Web search failed.");
     } finally {
       if (seq === scrapeSeqRef.current) {
         setIsLoading(false);
@@ -221,36 +209,172 @@ export function WebBrowserPanel({
     }
   }, []);
 
-  const navigateTo = useCallback(
-    async (targetUrl: string) => {
-      let formattedUrl = targetUrl.trim();
-      if (!formattedUrl) return;
+  const scrapeUrl = useCallback(
+    async (urlToScrape: string) => {
+      if (!urlToScrape || !isSafeHttpUrl(urlToScrape)) return;
 
-      if (!isUrl(formattedUrl)) {
-        formattedUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(formattedUrl)}`;
-      } else if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(formattedUrl)) {
-        formattedUrl = `https://${formattedUrl}`;
+      const ddgQuery = getSearchQueryFromDdgUrl(urlToScrape);
+      if (ddgQuery !== null) {
+        await runSearch(ddgQuery);
+        return;
       }
 
-      if (!isSafeHttpUrl(formattedUrl)) {
+      const seq = ++scrapeSeqRef.current;
+      scrapeAbortRef.current?.abort();
+      const controller = new AbortController();
+      scrapeAbortRef.current = controller;
+
+      setIsLoading(true);
+      setSearchResults([]);
+      setExtractedLinks([]);
+      setShowLinks(false);
+      setScrapedTitle(urlToScrape);
+      setScrapedContent("");
+      setScrapedMarkdown("");
+
+      try {
+        let isSameOrigin = false;
+        try {
+          if (typeof window !== "undefined") {
+            isSameOrigin = new URL(urlToScrape).origin === window.location.origin;
+          }
+        } catch {
+          isSameOrigin = false;
+        }
+
+        if (isSameOrigin) {
+          const res = await fetch(urlToScrape, { signal: controller.signal });
+          if (!res.ok) {
+            await res.body?.cancel?.().catch(() => {});
+            throw new Error(`HTTP ${res.status}`);
+          }
+          const raw = await readBoundedResponseText(res, 1024 * 1024);
+          if (controller.signal.aborted || seq !== scrapeSeqRef.current) return;
+
+          const titleMatch = raw.match(/<title[^>]*>([^<]+)<\/title>/i);
+          setScrapedTitle(titleMatch?.[1]?.trim() || urlToScrape);
+          const clean = raw
+            .replace(/<script[\s\S]*?<\/script>/gi, " ")
+            .replace(/<style[\s\S]*?<\/style>/gi, " ")
+            .replace(/<[^>]+>/g, " ")
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 24000);
+          setScrapedContent(clean || "Loaded local preview.");
+          setScrapedMarkdown(clean || "Loaded local preview.");
+        } else {
+          const proxyRes = await fetch("/api/web/fetch", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url: urlToScrape }),
+            signal: controller.signal,
+          });
+          const rawJson = await readBoundedResponseText(proxyRes, 2 * 1024 * 1024);
+          if (controller.signal.aborted || seq !== scrapeSeqRef.current) return;
+
+          let payload: any = null;
+          try {
+            payload = JSON.parse(rawJson);
+          } catch {
+            throw new Error(`Reader returned invalid response (HTTP ${proxyRes.status})`);
+          }
+          if (!proxyRes.ok || !payload || payload.ok === false) {
+            throw new Error(payload?.error || `HTTP ${proxyRes.status}`);
+          }
+
+          const finalUrl =
+            typeof payload.finalUrl === "string" && isSafeHttpUrl(payload.finalUrl)
+              ? payload.finalUrl
+              : urlToScrape;
+          setCurrentUrl(finalUrl);
+          setUrlInput(finalUrl);
+          setScrapedTitle(
+            typeof payload.title === "string" && payload.title.trim()
+              ? payload.title.trim()
+              : finalUrl
+          );
+
+          const text =
+            typeof payload.text === "string" ? payload.text.trim().slice(0, 48000) : "";
+          const markdown =
+            typeof payload.markdown === "string" && payload.markdown.trim()
+              ? payload.markdown.trim().slice(0, 48000)
+              : text;
+          const links: ExtractedLink[] = Array.isArray(payload.links)
+            ? payload.links
+                .filter(
+                  (l: any) =>
+                    l &&
+                    typeof l.url === "string" &&
+                    isSafeHttpUrl(l.url) &&
+                    typeof l.label === "string"
+                )
+                .slice(0, 40)
+            : [];
+
+          setScrapedContent(text);
+          setScrapedMarkdown(markdown);
+          setExtractedLinks(links);
+
+          if (!text && !markdown) {
+            setScrapedContent(
+              "No direct readable text was returned. Try switching to 'Live Frame' view."
+            );
+          }
+        }
+      } catch (e: any) {
+        if (controller.signal.aborted || e?.name === "AbortError" || seq !== scrapeSeqRef.current) {
+          return;
+        }
+        setScrapedContent(
+          `Unable to load page: ${e?.message || "Request failed."}\n\nTry a search query or switch to Live Frame.`
+        );
+        setScrapedMarkdown("");
+        toast.error("Failed to fetch page.");
+      } finally {
+        if (seq === scrapeSeqRef.current) {
+          setIsLoading(false);
+        }
+      }
+    },
+    [runSearch]
+  );
+
+  const navigateTo = useCallback(
+    async (target: string, preferredMode: "reader" | "live" = "reader") => {
+      const trimmed = target.trim();
+      if (!trimmed) return;
+
+      let targetUrl = trimmed;
+      if (!isLikelyUrl(trimmed)) {
+        targetUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(trimmed)}`;
+      } else if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+        targetUrl = `https://${trimmed}`;
+      }
+
+      if (!isSafeHttpUrl(targetUrl)) {
         toast.error("Only http:// and https:// URLs are permitted.");
         return;
       }
 
-      setUrlInput(formattedUrl);
-      setCurrentUrl(formattedUrl);
+      const displayValue = getSearchQueryFromDdgUrl(targetUrl) ?? targetUrl;
+      setUrlInput(displayValue);
+      setCurrentUrl(targetUrl);
+      setViewMode(preferredMode);
       setLiveFrameBlocked(false);
 
       setNavHistory((prev) => {
         const nextItems = prev.items.slice(0, prev.index + 1);
-        nextItems.push(formattedUrl);
+        nextItems.push(targetUrl);
         return {
           items: nextItems,
           index: nextItems.length - 1,
         };
       });
 
-      await scrapeUrl(formattedUrl);
+      if (preferredMode === "reader") {
+        await scrapeUrl(targetUrl);
+      }
     },
     [scrapeUrl]
   );
@@ -265,9 +389,7 @@ export function WebBrowserPanel({
       pendingNavigation.nonce !== lastHandledNonceRef.current
     ) {
       lastHandledNonceRef.current = pendingNavigation.nonce;
-      setViewMode("live");
-      setLiveFrameBlocked(false);
-      void navigateToRef.current(pendingNavigation.url);
+      void navigateToRef.current(pendingNavigation.url, "live");
     }
   }, [pendingNavigation]);
 
@@ -275,7 +397,7 @@ export function WebBrowserPanel({
     const handleNavigateBrowser = (e: Event) => {
       const customEvent = e as CustomEvent<{ query: string }>;
       if (customEvent.detail?.query) {
-        void navigateToRef.current(customEvent.detail.query);
+        void navigateToRef.current(customEvent.detail.query, "reader");
       }
     };
     window.addEventListener("workspace-navigate-browser", handleNavigateBrowser);
@@ -290,7 +412,7 @@ export function WebBrowserPanel({
     const url = navHistory.items[prevIdx] ?? "";
     setNavHistory((prev) => ({ ...prev, index: prevIdx }));
     setLiveFrameBlocked(false);
-    setUrlInput(url);
+    setUrlInput(getSearchQueryFromDdgUrl(url) ?? url);
     setCurrentUrl(url);
     if (url) {
       void scrapeUrl(url);
@@ -299,8 +421,10 @@ export function WebBrowserPanel({
       scrapeSeqRef.current++;
       setIsLoading(false);
       setScrapedContent("");
+      setScrapedMarkdown("");
       setScrapedTitle("");
       setSearchResults([]);
+      setExtractedLinks([]);
     }
   };
 
@@ -310,7 +434,7 @@ export function WebBrowserPanel({
     const url = navHistory.items[nextIdx] ?? "";
     setNavHistory((prev) => ({ ...prev, index: nextIdx }));
     setLiveFrameBlocked(false);
-    setUrlInput(url);
+    setUrlInput(getSearchQueryFromDdgUrl(url) ?? url);
     setCurrentUrl(url);
     if (url) {
       void scrapeUrl(url);
@@ -319,33 +443,17 @@ export function WebBrowserPanel({
       scrapeSeqRef.current++;
       setIsLoading(false);
       setScrapedContent("");
+      setScrapedMarkdown("");
       setScrapedTitle("");
       setSearchResults([]);
+      setExtractedLinks([]);
     }
   };
 
-  const handleGoHome = () => {
-    scrapeAbortRef.current?.abort();
-    scrapeSeqRef.current++;
-    setIsLoading(false);
-    setLiveFrameBlocked(false);
-    setUrlInput("");
-    setCurrentUrl("");
-    setScrapedContent("");
-    setScrapedTitle("");
-    setSearchResults([]);
-    setNavHistory((prev) => {
-      const nextItems = prev.items.slice(0, prev.index + 1);
-      nextItems.push("");
-      return {
-        items: nextItems,
-        index: nextItems.length - 1,
-      };
-    });
-  };
-
   const handleCopy = async () => {
-    const ok = await copyToClipboard(scrapedContent);
+    const textToCopy = scrapedMarkdown || scrapedContent;
+    if (!textToCopy) return;
+    const ok = await copyToClipboard(textToCopy);
     if (!ok) {
       toast.error("Clipboard access denied by browser.");
       return;
@@ -353,22 +461,23 @@ export function WebBrowserPanel({
     setCopied(true);
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     copyTimerRef.current = setTimeout(() => setCopied(false), 2000);
-    toast.success("Scraped text copied to clipboard!");
+    toast.success("Reader content copied to clipboard!");
   };
 
   const handleSendToWorkspace = () => {
-    if (onImportContent && scrapedContent) {
-      onImportContent(scrapedTitle || "Scraped URL Content", currentUrl, scrapedContent);
-      toast.success("Scraped content sent to workspace Knowledge Hub!");
+    const body = scrapedMarkdown || scrapedContent;
+    if (onImportContent && body) {
+      onImportContent(scrapedTitle || "Web Reader Page", currentUrl, body);
+      toast.success("Saved page to Knowledge Hub.");
     } else {
-      toast.error("Import target was not found.");
+      toast.error("No content available to save.");
     }
   };
 
   const handleAddCustomBmark = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newBmarkName.trim() || !newBmarkUrl.trim()) {
-      toast.error("Please fill name and URL parameters.");
+      toast.error("Enter both name and URL.");
       return;
     }
     let formattedUrl = newBmarkUrl.trim();
@@ -379,36 +488,19 @@ export function WebBrowserPanel({
       toast.error("Bookmark URL must use http:// or https://");
       return;
     }
-    const next = [...bookmarks, { name: newBmarkName.trim(), url: formattedUrl, icon: newBmarkIcon || "🔗" }];
-    setBookmarks(next);
-    try {
-      localStorage.setItem("uaw-browser-bookmarks", JSON.stringify(next));
-    } catch {}
+    const next = [...bookmarks, { name: newBmarkName.trim(), url: formattedUrl }];
+    persistBookmarks(next);
     setNewBmarkName("");
     setNewBmarkUrl("");
-    setNewBmarkIcon("🔗");
     setShowAddForm(false);
-    toast.success("Bookmark added successfully!");
+    toast.success("Bookmark saved.");
   };
 
   const handleDeleteBmark = (urlToDelete: string) => {
-    const next = bookmarks.filter(b => b.url !== urlToDelete);
-    setBookmarks(next);
-    try {
-      localStorage.setItem("uaw-browser-bookmarks", JSON.stringify(next));
-    } catch {}
-    toast.success("Bookmark deleted.");
+    persistBookmarks(bookmarks.filter((b) => b.url !== urlToDelete));
+    toast.success("Bookmark removed.");
   };
 
-  const handleResetBookmarks = () => {
-    setBookmarks(DEFAULT_BOOKMARKS);
-    try {
-      localStorage.setItem("uaw-browser-bookmarks", JSON.stringify(DEFAULT_BOOKMARKS));
-    } catch {}
-    toast.success("Bookmarks reset to default list.");
-  };
-
-  // Filter bookmarks dynamically
   const filteredBookmarks = useMemo(() => {
     const q = bookmarkSearch.trim().toLowerCase();
     if (!q) return bookmarks;
@@ -417,267 +509,312 @@ export function WebBrowserPanel({
     );
   }, [bookmarks, bookmarkSearch]);
 
+  const markdownComponents = useMemo(
+    () => ({
+      a: ({ href, children }: { href?: string; children?: React.ReactNode }) => {
+        const safeHref = sanitizeMarkdownHref(href);
+        if (!safeHref || !isSafeHttpUrl(safeHref)) {
+          return <span>{children}</span>;
+        }
+        return (
+          <a
+            href={safeHref}
+            onClick={(ev) => {
+              ev.preventDefault();
+              void navigateTo(safeHref, "reader");
+            }}
+            className="text-primary underline decoration-primary/40 hover:decoration-primary cursor-pointer"
+          >
+            {children}
+          </a>
+        );
+      },
+      h1: ({ children }: { children?: React.ReactNode }) => (
+        <h1 className="text-sm font-bold text-foreground mt-3 mb-1.5">{children}</h1>
+      ),
+      h2: ({ children }: { children?: React.ReactNode }) => (
+        <h2 className="text-[13px] font-semibold text-foreground mt-2.5 mb-1">{children}</h2>
+      ),
+      h3: ({ children }: { children?: React.ReactNode }) => (
+        <h3 className="text-xs font-semibold text-foreground mt-2 mb-1">{children}</h3>
+      ),
+      p: ({ children }: { children?: React.ReactNode }) => (
+        <p className="text-[11px] leading-relaxed text-foreground/90 mb-2">{children}</p>
+      ),
+      ul: ({ children }: { children?: React.ReactNode }) => (
+        <ul className="list-disc pl-4 space-y-1 text-[11px] text-foreground/90 mb-2">{children}</ul>
+      ),
+      ol: ({ children }: { children?: React.ReactNode }) => (
+        <ol className="list-decimal pl-4 space-y-1 text-[11px] text-foreground/90 mb-2">{children}</ol>
+      ),
+      blockquote: ({ children }: { children?: React.ReactNode }) => (
+        <blockquote className="border-l-2 border-primary/40 pl-2.5 text-[11px] text-muted-foreground italic my-2">
+          {children}
+        </blockquote>
+      ),
+      pre: ({ children }: { children?: React.ReactNode }) => (
+        <pre className="p-2 rounded-lg bg-muted/60 border border-border/40 text-[11px] font-mono overflow-x-auto my-2">
+          {children}
+        </pre>
+      ),
+      code: ({ children }: { children?: React.ReactNode }) => (
+        <code className="px-1 py-0.5 rounded bg-muted/60 font-mono text-[11px]">{children}</code>
+      ),
+    }),
+    [navigateTo]
+  );
+
+  const isSearchView = currentUrl ? getSearchQueryFromDdgUrl(currentUrl) !== null : false;
+
   return (
-    <div className="h-full flex flex-col bg-background/50 text-foreground text-xs rounded-xl overflow-hidden border border-border/40">
-      {/* Mini Address Bar */}
-      <div className="p-2 border-b border-border/30 bg-muted/30 flex flex-col gap-1.5 shrink-0">
-        <div className="flex items-center gap-1.5 font-sans">
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="h-7 w-7 rounded-lg shrink-0"
-            onClick={handleGoBack}
-            disabled={navHistory.index <= 0}
-            title="Go Back"
-            aria-label="Browser back"
-          >
-            <ArrowLeft className="w-4 h-4" />
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="h-7 w-7 rounded-lg shrink-0"
-            onClick={handleGoForward}
-            disabled={navHistory.index >= navHistory.items.length - 1}
-            title="Go Forward"
-            aria-label="Browser forward"
-          >
-            <ArrowRight className="w-4 h-4" />
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="h-7 w-7 rounded-lg shrink-0"
-            onClick={() => currentUrl && navigateTo(currentUrl)}
-            disabled={!currentUrl}
-            title="Refresh"
-            aria-label="Refresh page"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="h-7 w-7 rounded-lg shrink-0"
-            onClick={handleGoHome}
-            title="Home / Search Console"
-            aria-label="Browser home"
-          >
-            <Home className="w-3.5 h-3.5" />
-          </Button>
-          
-          <div className="flex-1 relative flex items-center">
-            <Search className="w-3.5 h-3.5 text-muted-foreground/60 absolute left-2" />
+    <div className="h-full flex flex-col bg-background/60 text-foreground text-xs rounded-xl overflow-hidden border border-border/40 min-w-0">
+      {/* Compact Single-Line Navigation & Search Bar */}
+      <div className="p-2 border-b border-border/30 bg-muted/25 flex flex-col gap-1.5 shrink-0">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void navigateTo(urlInput, "reader");
+          }}
+          className="flex items-center gap-1 min-w-0 font-sans"
+        >
+          <TooltipProvider delay={250}>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="h-7 w-7 rounded-lg shrink-0"
+                    onClick={handleGoBack}
+                    disabled={navHistory.index <= 0}
+                    aria-label="Reader back"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                  </Button>
+                }
+              />
+              <TooltipContent side="bottom">Back</TooltipContent>
+            </Tooltip>
+
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="h-7 w-7 rounded-lg shrink-0"
+                    onClick={handleGoForward}
+                    disabled={navHistory.index >= navHistory.items.length - 1}
+                    aria-label="Reader forward"
+                  >
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </Button>
+                }
+              />
+              <TooltipContent side="bottom">Forward</TooltipContent>
+            </Tooltip>
+
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="h-7 w-7 rounded-lg shrink-0"
+                    onClick={() => currentUrl && void scrapeUrl(currentUrl)}
+                    disabled={!currentUrl || isLoading}
+                    aria-label="Refresh page"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? "animate-spin text-primary" : ""}`} />
+                  </Button>
+                }
+              />
+              <TooltipContent side="bottom">Refresh</TooltipContent>
+            </Tooltip>
+          </TooltipProvider>
+
+          <div className="flex-1 relative flex items-center min-w-0">
+            <Search className="w-3.5 h-3.5 text-muted-foreground/60 absolute left-2 pointer-events-none" />
             <Input
               value={urlInput}
               onChange={(e) => setUrlInput(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && navigateTo(urlInput)}
-              className="pl-7 h-7 text-xs bg-background/80 border-border/50 focus-visible:ring-0 focus-visible:border-primary/50 transition-colors rounded-lg w-full font-sans"
-              placeholder="Enter HTTPS link or search query..."
+              aria-label="URL or search query"
+              className="pl-7 h-7 text-xs bg-background/85 border-border/50 focus-visible:ring-0 focus-visible:border-primary/50 transition-colors rounded-lg w-full font-sans"
+              placeholder="URL or search query..."
             />
           </div>
+
+          <Button
+            type="submit"
+            size="sm"
+            disabled={!urlInput.trim() || isLoading}
+            className="h-7 px-2.5 text-[11px] font-medium rounded-lg shrink-0 cursor-pointer"
+          >
+            Go
+          </Button>
+        </form>
+
+        {/* Compact Collapsible Bookmark Pills Strip */}
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between gap-1.5 min-w-0">
+            <button
+              type="button"
+              onClick={() => setBookmarksOpen((prev) => !prev)}
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+            >
+              <Bookmark className="w-3 h-3 text-primary shrink-0" />
+              <span>Bookmarks ({bookmarks.length})</span>
+              {bookmarksOpen ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+            </button>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              {bookmarksOpen && bookmarks.length > 6 && (
+                <Input
+                  value={bookmarkSearch}
+                  onChange={(e) => setBookmarkSearch(e.target.value)}
+                  placeholder="Filter..."
+                  aria-label="Filter bookmarks"
+                  className="h-6 w-24 text-[11px] px-2 bg-background border-border/40 focus-visible:ring-0 focus-visible:border-primary/50 rounded-md"
+                />
+              )}
+              <button
+                type="button"
+                onClick={() => setShowAddForm((prev) => !prev)}
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[11px] font-medium text-primary hover:bg-primary/10 transition-colors cursor-pointer"
+              >
+                <Plus className="w-3 h-3" /> {showAddForm ? "Cancel" : "Add"}
+              </button>
+            </div>
+          </div>
+
+          {bookmarksOpen && (
+            <div className="flex flex-wrap items-center gap-1 min-w-0">
+              {filteredBookmarks.map((bookmark) => (
+                <div
+                  key={bookmark.url}
+                  className="inline-flex items-center rounded-md border border-border/50 bg-background/80 hover:border-border transition-colors max-w-full"
+                >
+                  <button
+                    type="button"
+                    onClick={() => void navigateTo(bookmark.url, "reader")}
+                    className="px-2 py-0.5 text-[11px] font-medium text-foreground/90 hover:text-foreground truncate max-w-[130px] cursor-pointer"
+                  >
+                    {bookmark.name}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteBmark(bookmark.url)}
+                    aria-label={`Delete bookmark ${bookmark.name}`}
+                    className="pr-1.5 pl-0.5 py-0.5 text-muted-foreground hover:text-destructive transition-colors cursor-pointer shrink-0"
+                  >
+                    <X className="w-2.5 h-2.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {showAddForm && (
+            <form
+              onSubmit={handleAddCustomBmark}
+              className="flex flex-wrap items-center gap-1.5 p-1.5 rounded-lg border border-border/40 bg-background/90"
+            >
+              <Input
+                placeholder="Label"
+                value={newBmarkName}
+                onChange={(e) => setNewBmarkName(e.target.value)}
+                aria-label="Bookmark label"
+                className="h-7 flex-1 min-w-[80px] text-[11px] rounded-md px-2 focus-visible:ring-0 focus-visible:border-primary/50"
+              />
+              <Input
+                placeholder="https://example.com"
+                value={newBmarkUrl}
+                onChange={(e) => setNewBmarkUrl(e.target.value)}
+                aria-label="Bookmark URL"
+                className="h-7 flex-[2] min-w-[120px] text-[11px] rounded-md px-2 focus-visible:ring-0 focus-visible:border-primary/50"
+              />
+              <Button
+                type="submit"
+                size="sm"
+                className="h-7 px-2.5 text-[11px] rounded-md shrink-0 cursor-pointer"
+              >
+                Save
+              </Button>
+            </form>
+          )}
         </div>
 
-        {/* View Selection Row */}
+        {/* Mode & Status Row when a page/search is active */}
         {currentUrl && (
-          <div className="flex items-center justify-between mt-1 pt-0.5 border-t border-border/10">
-            <div className="flex gap-1.5 font-sans">
+          <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1 border-t border-border/20">
+            <div className="flex items-center gap-1 font-sans">
               <button
                 type="button"
                 onClick={() => {
                   setViewMode("reader");
-                  scrapeUrl(currentUrl);
+                  if (!scrapedContent && !searchResults.length) {
+                    void scrapeUrl(currentUrl);
+                  }
                 }}
-                className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors cursor-pointer ${
-                  viewMode === "reader" ? "bg-primary text-primary-foreground shadow-sm" : "hover:bg-muted text-muted-foreground"
+                className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                  viewMode === "reader"
+                    ? "bg-primary text-primary-foreground shadow-xs"
+                    : "hover:bg-muted text-muted-foreground"
                 }`}
               >
-                Reader Mode (Text/RAG)
+                Reader
               </button>
-              <button
-                type="button"
-                onClick={() => setViewMode("live")}
-                className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors cursor-pointer ${
-                  viewMode === "live" ? "bg-primary text-primary-foreground shadow-sm" : "hover:bg-muted text-muted-foreground"
-                }`}
-              >
-                Live Frame
-              </button>
+              {!isSearchView && (
+                <button
+                  type="button"
+                  onClick={() => setViewMode("live")}
+                  className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                    viewMode === "live"
+                      ? "bg-primary text-primary-foreground shadow-xs"
+                      : "hover:bg-muted text-muted-foreground"
+                  }`}
+                >
+                  Live Frame
+                </button>
+              )}
             </div>
 
-            <span className="text-[11px] font-mono tabular-nums text-muted-foreground truncate max-w-[120px]" title={currentUrl}>
-              {viewMode === "live" ? "interactive HTML" : `${scrapedContent.length} chars`}
-            </span>
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-[11px] font-mono tabular-nums text-muted-foreground whitespace-nowrap">
+                {viewMode === "live"
+                  ? "embedded frame"
+                  : searchResults.length > 0
+                    ? `${searchResults.length} results`
+                    : `${scrapedContent.length} chars`}
+              </span>
+              {isSafeHttpUrl(currentUrl) && !isSearchView && (
+                <a
+                  href={currentUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-primary hover:underline inline-flex items-center gap-1 text-[11px] shrink-0"
+                >
+                  Open <ExternalLink className="w-2.5 h-2.5" />
+                </a>
+              )}
+            </div>
           </div>
         )}
       </div>
 
-      {/* Main Content Pane */}
-      <div className="flex-1 relative overflow-auto bg-background p-0 scrollbar-custom">
+      {/* Main Reader / Search / Live Frame Stage */}
+      <div className="flex-1 relative overflow-y-auto bg-background scrollbar-custom min-h-0">
         {!currentUrl ? (
-          /* Browser Hub Landing Page */
-          <div className="p-3.5 flex flex-col justify-between h-full min-h-[350px] space-y-4">
-            <div className="space-y-4">
-              <div className="text-center py-2.5 space-y-1">
-                <div className="inline-flex items-center justify-center w-10 h-10 rounded-full bg-primary/10 text-primary mb-1">
-                  <Globe className="w-5 h-5" />
-                </div>
-                <h3 className="text-xs font-semibold tracking-tight text-foreground">Web Browser & Scraper Console</h3>
-                <p className="text-[11px] text-muted-foreground max-w-[220px] mx-auto leading-relaxed">
-                  Type topics to run DuckDuckGo queries or paste URLs to parse and stream live elements directly into your conversation.
-                </p>
-              </div>
-
-              {/* Enhanced interactive Bookmark Manager */}
-              <div className="space-y-2 border border-border/15 dark:border-zinc-800/50 bg-muted/10 p-3 rounded-2xl">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-1 font-sans">
-                    <Bookmark className="w-3 h-3 text-primary" />
-                    <span className="text-[11px] font-semibold text-foreground block">Workspace Bookmarks</span>
-                  </div>
-                  
-                  <div className="flex items-center gap-1 font-sans">
-                    <button
-                      type="button"
-                      onClick={() => setShowAddForm(!showAddForm)}
-                      className="px-2 py-0.5 rounded bg-primary/10 hover:bg-primary/20 text-primary hover:text-primary font-bold text-[11px] flex items-center gap-1 transition-all cursor-pointer"
-                    >
-                      <Plus className="w-2.5 h-2.5" /> {showAddForm ? "Close Form" : "Add New"}
-                    </button>
-                    
-                    <button
-                      type="button"
-                      onClick={handleResetBookmarks}
-                      className="px-2 py-0.5 rounded hover:bg-muted text-muted-foreground/80 hover:text-foreground font-semibold text-[11px] transition-all cursor-pointer"
-                      title="Reset Bookmarks to Default presets"
-                    >
-                      Reset
-                    </button>
-                  </div>
-                </div>
-
-                {/* Bookmark Add Form */}
-                {showAddForm && (
-                  <form onSubmit={handleAddCustomBmark} className="p-2.5 bg-background border border-border/30 rounded-xl space-y-2 text-[11px] animate-in fade-in slide-in-from-top-1 duration-200">
-                    <div className="grid grid-cols-3 gap-1.5 font-sans">
-                      <div className="col-span-1">
-                        <label className="text-[11px] font-medium text-muted-foreground pl-0.5 block mb-0.5">Title Name</label>
-                        <Input
-                          placeholder="e.g. Google"
-                          value={newBmarkName}
-                          onChange={(e) => setNewBmarkName(e.target.value)}
-                          className="h-7 text-[11px] rounded-lg px-2"
-                        />
-                      </div>
-                      <div className="col-span-2">
-                        <label className="text-[11px] font-medium text-muted-foreground pl-0.5 block mb-0.5">Link URL Address</label>
-                        <Input
-                          placeholder="google.com"
-                          value={newBmarkUrl}
-                          onChange={(e) => setNewBmarkUrl(e.target.value)}
-                          className="h-7 text-[11px] rounded-lg px-2"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="flex items-center justify-between pt-1 font-sans">
-                      <div className="flex items-center gap-1">
-                        <span className="text-[11px] text-muted-foreground">Pick Icon Emoji:</span>
-                        <select
-                          value={newBmarkIcon}
-                          onChange={(e) => setNewBmarkIcon(e.target.value)}
-                          className="bg-muted dark:bg-zinc-800 border-none rounded px-1.5 py-0.5 text-[11px] focus-visible:outline-none focus:outline-none font-sans cursor-pointer h-7"
-                        >
-                          <option value="🔗">🔗 Link</option>
-                          <option value="🌐">🌐 Web</option>
-                          <option value="💡">💡 Idea</option>
-                          <option value="💻">💻 Code</option>
-                          <option value="📝">📝 Note</option>
-                          <option value="📰">📰 News</option>
-                          <option value="⭐">⭐ Star</option>
-                          <option value="📁">📁 Docs</option>
-                        </select>
-                      </div>
-
-                      <Button
-                        type="submit"
-                        size="sm"
-                        className="h-7 px-3 rounded-lg text-[11px] font-bold cursor-pointer"
-                      >
-                        Save Bookmark
-                      </Button>
-                    </div>
-                  </form>
-                )}
-
-                {/* Bookmark Filter search input */}
-                {bookmarks.length > 0 && (
-                  <div className="relative flex items-center select-none pt-0.5">
-                    <Search className="w-3 h-3 absolute left-2 text-muted-foreground/50" />
-                    <Input
-                      value={bookmarkSearch}
-                      onChange={(e) => setBookmarkSearch(e.target.value)}
-                      placeholder="Quick filter bookmarks..."
-                      className="pl-7 h-7 text-[11px] bg-background border-border/40 focus-visible:ring-0 focus-visible:border-primary/40 rounded-lg w-full font-sans"
-                    />
-                  </div>
-                )}
-
-                {/* Bookmarks Grid list */}
-                {filteredBookmarks.length === 0 ? (
-                  <div className="text-center py-6 text-muted-foreground/60 text-[11px] italic">
-                    No matching bookmarks found.
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-1 gap-1.5 max-h-[280px] overflow-y-auto pr-0.5 scrollbar-custom">
-                    {filteredBookmarks.map((bookmark) => (
-                      <div
-                        key={bookmark.url}
-                        className="group flex items-center gap-1 rounded-xl bg-background hover:bg-muted/30 border border-border/15 hover:border-border/35 transition-all duration-150 pr-1.5 min-w-0"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => navigateTo(bookmark.url)}
-                          className="flex items-center gap-2 min-w-0 flex-1 p-2 text-left rounded-l-xl cursor-pointer focus-visible:outline-none focus-visible:ring-0"
-                        >
-                          <span className="text-xs shrink-0 select-none">{bookmark.icon}</span>
-                          <div className="min-w-0 flex-1">
-                            <div className="font-semibold text-[11px] text-foreground truncate">{bookmark.name}</div>
-                            <div className="text-[11px] text-muted-foreground truncate font-mono">{bookmark.url.replace(/^https?:\/\//i, "")}</div>
-                          </div>
-                        </button>
-
-                        {/* Sibling delete bookmark button (no overlapping hitboxes) */}
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteBmark(bookmark.url)}
-                          className="h-6 w-6 rounded-lg inline-flex items-center justify-center text-muted-foreground/75 hover:text-destructive hover:bg-destructive/10 transition-colors cursor-pointer shrink-0"
-                          title="Delete bookmark"
-                          aria-label={`Delete bookmark ${bookmark.name}`}
-                        >
-                          <Trash className="w-3 h-3" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            <div className="text-[11px] text-center text-muted-foreground/60 leading-normal border-t border-border/10 pt-3">
-              💡 Bypasses standard CORS limits using an integrated proxy to stream contents for instant RAG indexing.
-            </div>
+          <div className="px-4 py-6 text-center text-[11px] text-muted-foreground">
+            Enter a topic to search the web, or open any public HTTPS URL in clean Reader Markdown.
           </div>
-        ) : viewMode === "live" ? (
+        ) : viewMode === "live" && !isSearchView ? (
           <div className="w-full h-full relative flex flex-col">
             <div className="bg-amber-500/10 text-amber-700 dark:text-amber-300 px-2.5 py-1.5 text-[11px] flex flex-wrap items-center justify-between gap-1.5 border-b border-amber-500/20 shrink-0">
-              <span className="min-w-0">
-                COEP / X-Frame-Options may block external embeds.
-              </span>
+              <span className="min-w-0">External sites may block framing via X-Frame-Options.</span>
               <button
                 type="button"
                 onClick={() => {
@@ -693,7 +830,7 @@ export function WebBrowserPanel({
             {liveFrameBlocked ? (
               <div className="flex-1 flex flex-col items-center justify-center p-6 text-center gap-3 bg-muted/10">
                 <p className="text-xs text-muted-foreground max-w-xs leading-relaxed">
-                  This site refused embedded framing under browser COEP or X-Frame-Options policies.
+                  This site refused embedded framing under browser frame policies.
                 </p>
                 <Button
                   type="button"
@@ -703,7 +840,7 @@ export function WebBrowserPanel({
                     setLiveFrameBlocked(false);
                     void scrapeUrl(currentUrl);
                   }}
-                  className="h-7 text-xs"
+                  className="h-7 text-xs cursor-pointer"
                 >
                   Open in Reader Mode
                 </Button>
@@ -722,147 +859,160 @@ export function WebBrowserPanel({
                 className="flex-1 w-full bg-white h-full border-0"
                 sandbox="allow-same-origin allow-scripts allow-popups allow-forms"
                 referrerPolicy="no-referrer"
-                title="Web Browser Live Frame"
+                title="Web Reader Live Frame"
               />
             )}
           </div>
+        ) : isLoading ? (
+          <div className="flex flex-col items-center justify-center py-16 text-muted-foreground gap-2">
+            <RefreshCw className="w-5 h-5 animate-spin text-primary" />
+            <span className="text-[11px] font-medium">
+              {isSearchView ? "Searching web..." : "Fetching readable page..."}
+            </span>
+          </div>
         ) : searchResults.length > 0 ? (
-          <div className="p-3 h-full overflow-y-auto flex flex-col justify-between scrollbar-custom">
-            <div className="space-y-3">
-              {scrapedTitle && (
-                <div className="text-[11.5px] font-bold tracking-tight text-foreground border-b pb-1 dark:border-border/30 flex items-center justify-between">
-                  <span className="truncate">{scrapedTitle}</span>
-                  <span className="text-[11px] text-muted-foreground font-normal">{searchResults.length} results</span>
-                </div>
-              )}
-              {isLoading ? (
-                <div className="flex flex-col items-center justify-center py-20 text-muted-foreground gap-2">
-                  <RefreshCw className="w-5 h-5 animate-spin text-primary" />
-                  <span className="text-[11px] font-medium">Running search query...</span>
-                </div>
-              ) : (
-                <div className="space-y-2.5">
-                  {searchResults.map((res, index) => (
-                    <div
-                      key={index}
-                      className="p-3 bg-muted/20 hover:bg-muted/45 transition-all rounded-xl border border-border/10 flex flex-col gap-1 text-left relative group duration-200"
+          <div className="p-3 space-y-2.5">
+            {scrapedTitle && (
+              <div className="text-xs font-semibold text-foreground border-b border-border/30 pb-1.5 flex items-center justify-between gap-2">
+                <span className="truncate">{scrapedTitle}</span>
+                <span className="text-[11px] text-muted-foreground font-normal shrink-0">
+                  {searchResults.length} results
+                </span>
+              </div>
+            )}
+
+            <div className="space-y-2">
+              {searchResults.map((res, index) => (
+                <div
+                  key={`${res.url}-${index}`}
+                  className="p-2.5 bg-muted/20 hover:bg-muted/40 transition-colors rounded-xl border border-border/30 flex flex-col gap-1 text-left"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void navigateTo(res.url, "reader")}
+                      className="text-primary font-semibold hover:underline text-xs leading-snug text-left min-w-0 flex-1 cursor-pointer"
                     >
-                      <button
-                        type="button"
-                        onClick={() => navigateTo(res.url)}
-                        className="text-primary font-bold hover:underline text-[11px] leading-tight text-left pr-24 focus-visible:outline-none"
-                      >
-                        {res.title}
-                      </button>
-                      <p className="text-[11px] text-muted-foreground/95 font-mono truncate max-w-[240px] select-all">
-                        {res.url}
-                      </p>
-                      <p className="text-[11px] text-muted-foreground/80 leading-normal line-clamp-2 md:line-clamp-3 font-sans">
-                        {res.snippet}
-                      </p>
-                      
-                      <div className="absolute right-3 top-3 flex items-center gap-1 opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-opacity">
-                        {onInsertToPrompt && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onInsertToPrompt(`[Search Link: ${res.title}](${res.url}) - "${res.snippet}"`);
-                              toast.success("Snippet appended to your chat input prompt!");
-                            }}
-                            className="h-6 px-2 rounded-lg text-[11px] font-bold bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 cursor-pointer transition-all flex items-center gap-1 shrink-0"
-                            title="Quote snippet to active chat prompt"
-                          >
-                            <MessageSquare className="w-2.5 h-2.5" /> Quote Context
-                          </button>
-                        )}
+                      {res.title}
+                    </button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {onInsertToPrompt && (
                         <button
                           type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            navigateTo(res.url);
+                          onClick={() => {
+                            onInsertToPrompt(
+                              `[Search Result: ${res.title}](${res.url}) - "${res.snippet}"`
+                            );
+                            toast.success("Result snippet inserted into prompt.");
                           }}
-                          className="h-6 px-2 rounded-lg text-[11px] font-semibold bg-primary/10 text-primary hover:bg-primary/20 transition-all cursor-pointer shadow-xs shrink-0 flex items-center gap-1 focus-visible:opacity-100"
+                          className="h-6 px-2 rounded-md text-[11px] font-medium bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 cursor-pointer inline-flex items-center gap-1"
                         >
-                          Read Site <ExternalLink className="w-2.5 h-2.5" />
+                          <MessageSquare className="w-2.5 h-2.5" /> Quote
                         </button>
-                      </div>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void navigateTo(res.url, "reader")}
+                        className="h-6 px-2 rounded-md text-[11px] font-medium bg-primary/10 text-primary hover:bg-primary/20 transition-colors cursor-pointer inline-flex items-center gap-1"
+                      >
+                        Read
+                      </button>
                     </div>
-                  ))}
+                  </div>
+                  <p className="text-[11px] text-muted-foreground font-mono truncate">{res.url}</p>
+                  <p className="text-[11px] text-foreground/80 leading-relaxed line-clamp-2">
+                    {res.snippet}
+                  </p>
                 </div>
-              )}
+              ))}
             </div>
           </div>
         ) : (
-          <div className="p-3 h-full overflow-y-auto flex flex-col justify-between scrollbar-custom">
-            <div className="space-y-2">
-              {scrapedTitle && (
-                <div className="text-[11px] font-bold tracking-tight text-foreground border-b pb-1 dark:border-border/30 flex items-center justify-between">
-                  <span className="truncate">{scrapedTitle}</span>
-                  {isSafeHttpUrl(currentUrl) && (
-                    <a
-                      href={currentUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="text-primary hover:underline flex items-center gap-1 text-[11px] font-normal shrink-0"
-                    >
-                      Open <ExternalLink className="w-2.5 h-2.5" />
-                    </a>
-                  )}
-                </div>
-              )}
-              {isLoading ? (
-                <div className="flex flex-col items-center justify-center py-20 text-muted-foreground gap-2">
-                  <RefreshCw className="w-5 h-5 animate-spin text-primary" />
-                  <span className="text-[11px] font-medium">Analyzing target page...</span>
-                </div>
+          <div className="p-3 flex flex-col gap-3">
+            {scrapedTitle && (
+              <div className="text-xs font-semibold text-foreground border-b border-border/30 pb-1.5 truncate">
+                {scrapedTitle}
+              </div>
+            )}
+
+            <div className="min-w-0 break-words">
+              {scrapedMarkdown ? (
+                <ReactMarkdown components={markdownComponents}>{scrapedMarkdown}</ReactMarkdown>
               ) : (
-                <p className="text-muted-foreground leading-relaxed whitespace-pre-line text-[11px] font-sans break-words bg-muted/10 p-2.5 rounded-lg border border-border/20">
+                <p className="text-[11px] leading-relaxed text-muted-foreground whitespace-pre-line">
                   {scrapedContent}
                 </p>
               )}
             </div>
 
-            {/* Utility Floating Actions inside reader card */}
-            {!isLoading && scrapedContent && (
-              <div className="flex flex-col gap-1.5 mt-4 pt-3 border-t border-border/20 shrink-0">
+            {extractedLinks.length > 0 && (
+              <div className="border-t border-border/25 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowLinks((prev) => !prev)}
+                  className="inline-flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground hover:text-foreground cursor-pointer"
+                >
+                  <Link2 className="w-3 h-3 text-primary" />
+                  <span>Extracted Links ({extractedLinks.length})</span>
+                  {showLinks ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                </button>
+                {showLinks && (
+                  <div className="mt-1.5 flex flex-col gap-1 max-h-40 overflow-y-auto scrollbar-custom">
+                    {extractedLinks.map((lnk) => (
+                      <button
+                        key={lnk.url}
+                        type="button"
+                        onClick={() => void navigateTo(lnk.url, "reader")}
+                        className="text-left text-[11px] text-primary hover:underline truncate cursor-pointer"
+                      >
+                        {lnk.label} — <span className="text-muted-foreground font-mono">{lnk.url}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {(scrapedMarkdown || scrapedContent) && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-2.5 border-t border-border/25 shrink-0">
                 <Button
                   type="button"
                   onClick={handleSendToWorkspace}
                   variant="default"
                   size="sm"
-                  className="w-full h-7 text-[11px] rounded-lg gap-1.5 shadow-xs cursor-pointer font-sans"
+                  className="h-7 px-2.5 text-[11px] rounded-lg gap-1.5 cursor-pointer"
                 >
-                  <Download className="w-3 h-3" /> Scrape to Chat Context / RAG
+                  <Download className="w-3 h-3" /> Save to Knowledge
                 </Button>
-                
-                <div className="flex gap-2">
-                  {onInsertToPrompt && (
-                    <Button
-                      type="button"
-                      onClick={() => {
-                        onInsertToPrompt(`[Source Context: ${scrapedTitle || "Scraped URL"}](${currentUrl})\n\n${scrapedContent.substring(0, 2000)}...`);
-                        toast.success("Quote chunk inserted in chat prompt!");
-                      }}
-                      variant="outline"
-                      size="sm"
-                      className="flex-1 h-7 text-[11px] rounded-lg gap-1.5 border-emerald-500/20 hover:bg-emerald-500/5 hover:text-emerald-500 text-foreground transition-all cursor-pointer font-sans"
-                    >
-                      <MessageSquare className="w-3 h-3 text-emerald-500" /> Insert to Prompt
-                    </Button>
-                  )}
-                  
+
+                {onInsertToPrompt && (
                   <Button
                     type="button"
-                    onClick={handleCopy}
+                    onClick={() => {
+                      const excerpt = (scrapedMarkdown || scrapedContent).slice(0, 2000);
+                      onInsertToPrompt(
+                        `[Source Context: ${scrapedTitle || "Web Reader"}](${currentUrl})\n\n${excerpt}`
+                      );
+                      toast.success("Source excerpt inserted into chat prompt.");
+                    }}
                     variant="outline"
                     size="sm"
-                    className="h-7 text-[11px] rounded-lg gap-1.5 cursor-pointer flex-1 font-sans"
+                    className="h-7 px-2.5 text-[11px] rounded-lg gap-1.5 cursor-pointer"
                   >
-                    {copied ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
-                    Copy Content
+                    <MessageSquare className="w-3 h-3 text-emerald-500" /> Add to Chat
                   </Button>
-                </div>
+                )}
+
+                <Button
+                  type="button"
+                  onClick={handleCopy}
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2.5 text-[11px] rounded-lg gap-1.5 cursor-pointer"
+                >
+                  {copied ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+                  Copy
+                </Button>
               </div>
             )}
           </div>

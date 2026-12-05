@@ -82,7 +82,7 @@ describe("P41 Backup Sanitization, ZIP Slugs, Stream Guards & Workstation Bounds
     expect(entries.some((name) => name.startsWith("chats/Test_Session_"))).toBe(true);
   });
 
-  it("read_url_content surfaces clean errors when CORS proxy returns non-JSON HTML", async () => {
+  it("read_url_content surfaces clean errors when /api/web/fetch returns non-JSON HTML", async () => {
     const ctx: ToolExecutionContext = {
       sessions: [],
       knowledge: [],
@@ -91,7 +91,7 @@ describe("P41 Backup Sanitization, ZIP Slugs, Stream Guards & Workstation Bounds
       requestToolApproval: async () => true,
       deps: {
         fetchFn: (async (url: string) => {
-          if (url.includes("allorigins.win")) {
+          if (url === "/api/web/fetch") {
             return new Response("<html>Bad Gateway</html>", { status: 200 });
           }
           return new Response("Forbidden", { status: 403 });
@@ -104,7 +104,7 @@ describe("P41 Backup Sanitization, ZIP Slugs, Stream Guards & Workstation Bounds
       ctx
     );
     expect(res.success).toBe(false);
-    expect(String(res.error || "")).toContain("CORS proxy returned non-JSON payload");
+    expect(String(res.error || "")).toContain("Reader proxy returned non-JSON payload");
   });
 
   it("enforces P41 backend, Yjs, SymPy, and workstation safeguards across source files", () => {

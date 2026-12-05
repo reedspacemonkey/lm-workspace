@@ -15,7 +15,9 @@ import {
   Globe,
   Info,
   LineChart,
+  Maximize2,
   MessageSquare,
+  Minimize2,
   MoreHorizontal,
   PanelRightClose,
   Plus,
@@ -663,7 +665,9 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
   ]);
 
   const activePanelWidth =
-    !isBenchmarking && rightSidebarTab === "doc" && isRightPanelExpanded
+    !isBenchmarking &&
+    (rightSidebarTab === "doc" || rightSidebarTab === "lab") &&
+    isRightPanelExpanded
       ? Math.max(rightSidebarWidth, expandedRightSidebarWidth)
       : rightSidebarWidth;
 
@@ -925,35 +929,59 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
                   )}
                   aria-hidden={isBenchmarking || rightSidebarTab !== "lab"}
                 >
-                  <div className="pt-2 px-2 mb-3 shrink-0">
-                    <div className="grid grid-cols-2 bg-muted/60 p-0.5 rounded-lg">
+                  <div className="pt-2 px-2 mb-3 shrink-0 flex items-center gap-1.5">
+                    <div className="grid grid-cols-2 bg-muted/60 p-0.5 rounded-lg flex-1 min-w-0">
                       <button
                         type="button"
                         onClick={() => setLabSubTab("sandbox")}
                         className={cn(
-                          "flex items-center justify-center rounded-md py-1 text-xs transition-all cursor-pointer font-medium focus:outline-none",
+                          "flex items-center justify-center rounded-md py-1 text-xs transition-all cursor-pointer font-medium focus:outline-none whitespace-nowrap",
                           labSubTab === "sandbox"
                             ? "bg-background text-foreground shadow-xs font-semibold"
                             : "hover:text-foreground text-muted-foreground hover:bg-background/10"
                         )}
                       >
-                        <Terminal className="w-3.5 h-3.5 mr-1.5 text-primary" />
-                        Sandbox
+                        <Terminal className="w-3.5 h-3.5 mr-1.5 text-primary shrink-0" />
+                        Shell
                       </button>
                       <button
                         type="button"
                         onClick={() => setLabSubTab("browser")}
                         className={cn(
-                          "flex items-center justify-center rounded-md py-1 text-xs transition-all cursor-pointer font-medium focus:outline-none",
+                          "flex items-center justify-center rounded-md py-1 text-xs transition-all cursor-pointer font-medium focus:outline-none whitespace-nowrap",
                           labSubTab === "browser"
                             ? "bg-background text-foreground shadow-xs font-semibold"
                             : "hover:text-foreground text-muted-foreground hover:bg-background/10"
                         )}
                       >
-                        <Globe className="w-3.5 h-3.5 mr-1.5 text-primary" />
-                        Web Browser
+                        <Globe className="w-3.5 h-3.5 mr-1.5 text-primary shrink-0" />
+                        Web Reader
                       </button>
                     </div>
+
+                    {onToggleRightPanelExpanded && (
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <button
+                              type="button"
+                              aria-label={isRightPanelExpanded ? "Compact Lab drawer" : "Expand Lab drawer"}
+                              onClick={onToggleRightPanelExpanded}
+                              className="h-7 w-7 shrink-0 inline-flex items-center justify-center rounded-lg border border-border/40 bg-background/70 text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors cursor-pointer"
+                            >
+                              {isRightPanelExpanded ? (
+                                <Minimize2 className="w-3.5 h-3.5" />
+                              ) : (
+                                <Maximize2 className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          }
+                        />
+                        <TooltipContent side="bottom">
+                          {isRightPanelExpanded ? "Compact Drawer" : "Expand Drawer"}
+                        </TooltipContent>
+                      </Tooltip>
+                    )}
                   </div>
 
                   <div
@@ -968,7 +996,7 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
                     }
                   >
                     <Suspense
-                      fallback={<LazyPanelFallback label="Loading Sandbox..." />}
+                      fallback={<LazyPanelFallback label="Loading Shell..." />}
                     >
                       <WebContainerPanel
                         isVisible={
@@ -1004,7 +1032,7 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = memo(({
                     >
                       <Suspense
                         fallback={
-                          <LazyPanelFallback label="Loading Web Browser..." />
+                          <LazyPanelFallback label="Loading Web Reader..." />
                         }
                       >
                         <WebBrowserPanel

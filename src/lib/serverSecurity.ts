@@ -1470,4 +1470,290 @@ export function resolveToolConflictPlan(opts: {
   return { tools: undefined };
 }
 
+export interface RedirectValidationResult {
+  valid: boolean;
+  nextUrl?: string;
+  reason?: string;
+}
+
+export function resolveValidatedRedirectTarget(
+  locationHeader: string,
+  currentUrl: string
+): RedirectValidationResult {
+  const cleanLocation =
+    typeof locationHeader === "string"
+      ? locationHeader.replace(/[\r\n\0]/g, "").trim()
+      : "";
+  if (!cleanLocation) {
+    return { valid: false, reason: "Redirect response missing Location header" };
+  }
+
+  let resolvedUrl: string;
+  try {
+    resolvedUrl = new URL(cleanLocation, currentUrl).toString();
+  } catch {
+    return { valid: false, reason: "Redirect Location header is not a valid URL" };
+  }
+
+  const check = validateMcpHttpUrl(resolvedUrl, { allowLocalhost: false });
+  if (!check.valid || !check.url) {
+    return {
+      valid: false,
+      reason: check.reason || "Redirect target blocked by URL security policy",
+    };
+  }
+
+  return { valid: true, nextUrl: check.url.toString() };
+}
+
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+  mdash: "—",
+  ndash: "–",
+  rsquo: "'",
+  lsquo: "'",
+  rdquo: '"',
+  ldquo: '"',
+  hellip: "...",
+  copy: "(c)",
+};
+
+export function decodeHtmlEntities(input: string): string {
+  if (!input || typeof input !== "string") return "";
+  return input
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : "";
+    })
+    .replace(/&#(\d+);/g, (_m, dec) => {
+      const code = parseInt(dec, 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : "";
+    })
+    .replace(/&([a-zA-Z]+);/g, (full, name) => {
+      const mapped = NAMED_HTML_ENTITIES[name.toLowerCase()];
+      return mapped !== undefined ? mapped : full;
+    });
+}
+
+export interface ExtractedWebLink {
+  label: string;
+  url: string;
+}
+
+export interface ExtractedWebDocument {
+  title: string;
+  markdown: string;
+  text: string;
+  links: ExtractedWebLink[];
+}
+
+function stripTagsInline(raw: string): string {
+  return decodeHtmlEntities(raw.replace(/<[^>]+>/g, " "))
+    .replace(/[ \t]+/g, " ")
+    .trim();
+}
+
+export function extractWebDocumentFromHtml(
+  rawBody: string,
+  baseUrl: string,
+  contentType = "text/html"
+): ExtractedWebDocument {
+  const input = typeof rawBody === "string" ? rawBody : "";
+  const ct = String(contentType || "").toLowerCase();
+
+  if (ct.includes("application/json")) {
+    let pretty = input;
+    try {
+      pretty = JSON.stringify(JSON.parse(input), null, 2);
+    } catch {
+      pretty = input;
+    }
+    const capped = pretty.slice(0, 120_000);
+    return {
+      title: baseUrl,
+      markdown: "```json\n" + capped + "\n```",
+      text: capped,
+      links: [],
+    };
+  }
+
+  const looksLikeHtml =
+    ct.includes("html") ||
+    ct.includes("xhtml") ||
+    /<(?:!doctype|html|head|body|article|main|p|h[1-6]|div)\b/i.test(input.slice(0, 4096));
+
+  if (!looksLikeHtml) {
+    const cleanText = input.replace(/\r\n/g, "\n").trim().slice(0, 120_000);
+    return {
+      title: baseUrl,
+      markdown: cleanText,
+      text: cleanText,
+      links: [],
+    };
+  }
+
+  const titleMatch = input.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const title = titleMatch ? stripTagsInline(titleMatch[1]) || baseUrl : baseUrl;
+
+  const cleanedHtml = input
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<(script|style|noscript|iframe|svg|template)\b[^>]*>[\s\S]*?<\/\1>/gi, " ");
+
+  const links: ExtractedWebLink[] = [];
+  const seenUrls = new Set<string>();
+  const linkRegex = /<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>([\s\S]*?)<\/a>/gi;
+  let linkMatch: RegExpExecArray | null;
+  while ((linkMatch = linkRegex.exec(cleanedHtml)) !== null && links.length < 60) {
+    const rawHref = (linkMatch[1] ?? linkMatch[2] ?? linkMatch[3] ?? "").trim();
+    const label = stripTagsInline(linkMatch[4] || "");
+    if (!rawHref || rawHref.startsWith("#")) continue;
+    try {
+      const resolved = new URL(decodeHtmlEntities(rawHref), baseUrl).toString();
+      if (!isSafeHttpUrl(resolved) || seenUrls.has(resolved)) continue;
+      seenUrls.add(resolved);
+      links.push({
+        label: label || resolved,
+        url: resolved,
+      });
+    } catch {
+      // ignore invalid relative/malformed href
+    }
+  }
+
+  let mdSource = cleanedHtml
+    .replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_m, lvl, inner) => {
+      const heading = stripTagsInline(inner);
+      return heading ? `\n\n${"#".repeat(Number(lvl))} ${heading}\n\n` : "\n\n";
+    })
+    .replace(/<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>([\s\S]*?)<\/a>/gi, (_m, h1, h2, h3, inner) => {
+      const label = stripTagsInline(inner);
+      const rawHref = (h1 ?? h2 ?? h3 ?? "").trim();
+      if (!label) return "";
+      try {
+        const resolved = new URL(decodeHtmlEntities(rawHref), baseUrl).toString();
+        if (isSafeHttpUrl(resolved)) {
+          return `[${label}](${resolved})`;
+        }
+      } catch {
+        // fallback to plain label
+      }
+      return label;
+    })
+    .replace(/<li\b[^>]*>([\s\S]*?)<\/li>/gi, (_m, inner) => {
+      const item = stripTagsInline(inner);
+      return item ? `\n- ${item}` : "";
+    })
+    .replace(/<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi, (_m, inner) => {
+      const quote = stripTagsInline(inner);
+      return quote ? `\n\n> ${quote}\n\n` : "\n\n";
+    })
+    .replace(/<pre\b[^>]*>([\s\S]*?)<\/pre>/gi, (_m, inner) => {
+      const code = decodeHtmlEntities(inner.replace(/<[^>]+>/g, "")).trim();
+      return code ? `\n\n\`\`\`\n${code}\n\`\`\`\n\n` : "";
+    })
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(?:p|div|section|article|main|header|footer|aside|tr|table|ul|ol)>/gi, "\n\n")
+    .replace(/<(?:p|div|section|article|main|tr)\b[^>]*>/gi, "\n");
+
+  const markdown = decodeHtmlEntities(mdSource.replace(/<[^>]+>/g, " "))
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n[ \t]+/g, "\n")
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim()
+    .slice(0, 120_000);
+
+  const plainSource = cleanedHtml
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(?:p|div|section|article|h[1-6]|li|tr)>/gi, "\n");
+  const text = decodeHtmlEntities(plainSource.replace(/<[^>]+>/g, " "))
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n[ \t]+/g, "\n")
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim()
+    .slice(0, 120_000);
+
+  return {
+    title,
+    markdown: markdown || text,
+    text: text || markdown,
+    links,
+  };
+}
+
+export interface DuckDuckGoSearchResult {
+  title: string;
+  url: string;
+  snippet: string;
+}
+
+export function parseDuckDuckGoHtmlResults(
+  html: string,
+  maxResults = 12
+): DuckDuckGoSearchResult[] {
+  if (!html || typeof html !== "string") return [];
+  const limit = Math.max(1, Math.min(25, maxResults));
+  const results: DuckDuckGoSearchResult[] = [];
+  const seen = new Set<string>();
+
+  const anchorRegex =
+    /<a\b[^>]*class=["'][^"']*result__a[^"']*["'][^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>([\s\S]*?)<\/a>/gi;
+  let match: RegExpExecArray | null;
+
+  while ((match = anchorRegex.exec(html)) !== null && results.length < limit) {
+    let rawHref = decodeHtmlEntities((match[1] ?? match[2] ?? "").trim());
+    if (rawHref.startsWith("//")) {
+      rawHref = `https:${rawHref}`;
+    } else if (rawHref.startsWith("/")) {
+      rawHref = `https://duckduckgo.com${rawHref}`;
+    }
+
+    if (rawHref.includes("uddg=")) {
+      try {
+        const parsedDdg = new URL(rawHref);
+        const unwrapped = parsedDdg.searchParams.get("uddg");
+        if (unwrapped) {
+          rawHref = unwrapped;
+        }
+      } catch {
+        const parts = rawHref.split("uddg=");
+        if (parts[1]) {
+          try {
+            rawHref = decodeURIComponent(parts[1].split("&")[0]);
+          } catch {
+            // keep rawHref
+          }
+        }
+      }
+    }
+
+    if (!isSafeHttpUrl(rawHref) || seen.has(rawHref)) continue;
+    seen.add(rawHref);
+
+    const title = stripTagsInline(match[3] || "") || rawHref;
+    const tailWindow = html.slice(match.index, Math.min(html.length, match.index + 2400));
+    const snippetMatch = tailWindow.match(
+      /class=["'][^"']*result__snippet[^"']*["'][^>]*>([\s\S]*?)<\/(?:a|div|span)>/i
+    );
+    const snippet = snippetMatch
+      ? stripTagsInline(snippetMatch[1]) || "No summary available."
+      : "No summary available.";
+
+    results.push({ title, url: rawHref, snippet });
+  }
+
+  return results;
+}
+
+
 
